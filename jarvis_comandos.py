@@ -1,0 +1,1907 @@
+"""Comandos de voz do Jarvis (Spotify, PC, ditado, hora, clima, lembretes,
+área de transferência, pastas e pesquisa ao vivo).
+
+Usado pelo jarvis_escuta.py:  tratar(Fala(texto), contexto) -> str | None
+  - devolve o texto a falar quando a frase era um comando;
+  - devolve "" quando era um comando que não precisa de resposta falada;
+  - devolve None quando não era comando (o Jarvis segue para o LLM).
+
+Regras: nada de executar comando arbitrário por voz; ações destrutivas
+(desligar, reiniciar, suspender) pedem confirmação por voz.
+Configuração do Spotify: jarvis-escuta --spotify  (ver configurar_spotify).
+"""
+
+from __future__ import annotations
+
+import base64
+import ctypes
+import datetime as dt
+import difflib
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import threading
+import time
+import traceback
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+# ------------------------------------------------------------------ ajustes
+PASTA = Path.home() / ".openjarvis"
+ARQ_SPOTIFY = PASTA / "spotify.json"
+ARQ_LEMBRETES = PASTA / "lembretes.json"
+ARQ_PASTAS = PASTA / "jarvis-pastas.json"
+CIDADE_PADRAO = os.environ.get("JARVIS_CIDADE", "Amparo")
+COORDENADAS_PADRAO = {"amparo": ("Amparo", -22.70111, -46.76444)}
+
+DIAS = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira",
+        "sexta-feira", "sábado", "domingo"]
+MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho",
+         "agosto", "setembro", "outubro", "novembro", "dezembro"]
+
+# teclas virtuais do Windows
+VK_RETURN, VK_CONTROL, VK_MENU, VK_F4 = 0x0D, 0x11, 0x12, 0x73
+VK_LWIN, VK_V, VK_D = 0x5B, 0x56, 0x44
+VK_MUDO, VK_VOL_BAIXO, VK_VOL_CIMA = 0xAD, 0xAE, 0xAF
+VK_PROXIMA, VK_ANTERIOR, VK_PLAY_PAUSA = 0xB0, 0xB1, 0xB3
+_TECLAS_ESTENDIDAS = {VK_MUDO, VK_VOL_BAIXO, VK_VOL_CIMA, VK_PROXIMA, VK_ANTERIOR,
+                      0xB2, VK_PLAY_PAUSA, 0x25, 0x26, 0x27, 0x28, 0x2D}  # + setas e Insert
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+# --------------------------------------------------------------- contexto
+@dataclass
+class Contexto:
+    """O que o comando precisa do Jarvis: falar, ouvir, perguntar ao LLM."""
+
+    falar: Callable[[str], None] = lambda texto: None
+    ouvir: Callable[[], str] = lambda: ""
+    # llm(instrucao_extra, pergunta, longo=False) -> texto
+    llm: Callable[..., str] = lambda instrucao, pergunta, longo=False, **kw: ""
+    bip: Callable[..., None] = lambda *a, **k: None
+    notificar: Callable[[str, str], None] = lambda titulo, msg: None
+
+
+def norm(s: str) -> str:
+    s = unicodedata.normalize("NFKD", s.lower())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = re.sub(r"[^a-z0-9 ]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+# ----------------------------------------------- números por extenso -> dígitos
+_UNID = {"zero": 0, "um": 1, "uma": 1, "dois": 2, "duas": 2, "tres": 3, "quatro": 4,
+         "cinco": 5, "seis": 6, "sete": 7, "oito": 8, "nove": 9, "dez": 10, "onze": 11,
+         "doze": 12, "treze": 13, "quatorze": 14, "catorze": 14, "quinze": 15,
+         "dezesseis": 16, "dezessete": 17, "dezoito": 18, "dezenove": 19}
+_UNID9 = {k: v for k, v in _UNID.items() if 1 <= v <= 9}
+_DEZ = {"vinte": 20, "trinta": 30, "quarenta": 40, "cinquenta": 50, "sessenta": 60,
+        "setenta": 70, "oitenta": 80, "noventa": 90}
+_CEN = {"cem": 100, "cento": 100, "duzentos": 200, "trezentos": 300,
+        "quatrocentos": 400, "quinhentos": 500, "seiscentos": 600,
+        "setecentos": 700, "oitocentos": 800, "novecentos": 900}
+_UNIDADES_TEMPO = ("hora", "horas", "minuto", "minutos", "segundo", "segundos")
+
+
+def _numero_em(toks: list, i: int):
+    """Lê um número por extenso a partir de toks[i]: (valor, próximo índice) ou None."""
+    n, w = len(toks), toks[i][0]
+    if w in ("um", "uma"):  # "um/uma" só vira número antes de uma unidade de tempo
+        return (1, i + 1) if i + 1 < n and toks[i + 1][0] in _UNIDADES_TEMPO else None
+    j, total = i, 0
+    if toks[j][0] in _CEN:
+        total = _CEN[toks[j][0]]
+        j += 1
+        if j + 1 < n and toks[j][0] == "e" and (toks[j + 1][0] in _DEZ or toks[j + 1][0] in _UNID):
+            j += 1
+        else:
+            return total, j
+    if j < n and toks[j][0] in _DEZ:
+        total += _DEZ[toks[j][0]]
+        j += 1
+        if j + 1 < n and toks[j][0] == "e" and toks[j + 1][0] in _UNID9:
+            total += _UNID9[toks[j + 1][0]]
+            j += 2
+    elif j < n and toks[j][0] in _UNID:
+        total += _UNID[toks[j][0]]
+        j += 1
+    else:
+        return None
+    return total, j
+
+
+def _juntar_numeros(toks: list) -> list:
+    saida, i = [], 0
+    while i < len(toks):
+        if toks[i][0] == "cento" and saida and saida[-1][0] == "por":  # "por cento"
+            saida.append(toks[i])
+            i += 1
+            continue
+        if toks[i][0] in _UNID or toks[i][0] in _DEZ or toks[i][0] in _CEN:
+            r = _numero_em(toks, i)
+            if r:
+                valor, j = r
+                saida.append([str(valor), toks[i][1], toks[j - 1][2]])
+                i = j
+                continue
+        saida.append(toks[i])
+        i += 1
+    return saida
+
+
+# --------------------------------------------------------------------- Fala
+_PREFIXOS = (r"^(?:(?:ola|oi|fala|opa|ok|ei|hey|e ai) )*jarvis(?: |$)",
+             r"^(?:(?:por favor|pode|voce pode|voce poderia|poderia|consegue|voce consegue|"
+             r"sera que voce pode|sera que voce consegue|gostaria que voce|quero que voce|"
+             r"eu quero que voce) )+")
+_SUFIXO = r" (?:por favor|pra mim|para mim|agora|ai|jarvis)$"
+
+
+class Fala:
+    """A frase como o Whisper transcreveu, com duas visões:
+    .t        normalizada (sem acento/pontuação, números em dígitos, sem "Jarvis"
+              no começo nem "pra mim" no fim) para casar padrões;
+    original()  o trecho equivalente no texto original (com acentos) para
+              falar, digitar ou pesquisar.
+    """
+
+    def __init__(self, texto: str) -> None:
+        self.bruto = texto
+        self.palavras = texto.split()
+        toks = []
+        for i, p in enumerate(self.palavras):
+            for tk in norm(p).split():
+                toks.append([tk, i, i])
+        self.toks = _juntar_numeros(toks)
+        self.completo = " ".join(t[0] for t in self.toks)
+        ini, fim = 0, len(self.completo)
+        for _ in range(4):  # "Por favor, Jarvis, ..." / "..., pra mim, por favor"
+            antes = (ini, fim)
+            for pad in _PREFIXOS:
+                m = re.match(pad, self.completo[ini:fim])
+                if m:
+                    ini += m.end()
+            m = re.search(_SUFIXO, self.completo[ini:fim])
+            if m:
+                fim = ini + m.start()
+            if (ini, fim) == antes:
+                break
+        self._ini = ini
+        self.t = self.completo[ini:fim]
+
+    def _faixa_palavras(self, a: int, b: int):
+        """Índices de palavras (w0, w1) cobertos pelo trecho a..b de .t."""
+        A, B = self._ini + a, self._ini + b
+        i, j = self.completo[:A].count(" "), self.completo[:B].count(" ")
+        i, j = min(i, len(self.toks) - 1), min(max(j, i), len(self.toks) - 1)
+        return self.toks[i][1], self.toks[j][2]
+
+    def original(self, a: int, b: int) -> str:
+        if a >= b or not self.toks:
+            return ""
+        w0, w1 = self._faixa_palavras(a, b)
+        return " ".join(self.palavras[w0:w1 + 1])
+
+    def original_sem(self, trechos: list) -> str:
+        """Texto original sem as palavras que tocam nos trechos (a, b) de .t."""
+        fora: set = set()
+        for a, b in trechos:
+            if a < b and self.toks:
+                w0, w1 = self._faixa_palavras(a, b)
+                fora.update(range(w0, w1 + 1))
+        return " ".join(p for i, p in enumerate(self.palavras) if i not in fora)
+
+    def tudo(self) -> str:
+        return self.original(0, len(self.t))
+
+    def tudo_com_digitos(self) -> str:
+        """Como tudo(), mas números por extenso viram dígitos e vírgulas decimais
+        ("2,5") ficam como o Whisper escreveu."""
+        if not self.toks:
+            return ""
+        i = self.completo[:self._ini].count(" ") if self._ini else 0
+        n = len(self.t.split())
+        partes, ultima = [], -1
+        for texto, w0, w1 in self.toks[i:i + n]:
+            if w1 <= ultima:  # "2,5" vira dois tokens da mesma palavra
+                continue
+            ultima = w1
+            orig = " ".join(self.palavras[w0:w1 + 1])
+            partes.append(texto if texto.isdigit() and re.search(r"[a-zA-ZÀ-ÿ]", orig) else orig)
+        return " ".join(partes)
+
+
+# --------------------------------------------------------- data, hora e prompt
+def data_extenso(d: dt.date) -> str:
+    return f"{DIAS[d.weekday()]}, {d.day} de {MESES[d.month - 1]} de {d.year}"
+
+
+def data_hora_prompt() -> str:
+    """Vai no system prompt a cada chamada ao LLM (ele não sabe que dia é)."""
+    agora = dt.datetime.now()
+    return f"Data e hora atuais: {data_extenso(agora.date())}, {agora:%H:%M}."
+
+
+def hora_falada(d: dt.datetime) -> str:
+    h, m = d.hour, d.minute
+    mins = "" if m == 0 else f" e {m} minuto" + ("" if m == 1 else "s")
+    if h == 0:
+        return "É meia-noite" + (mins if m else "") + "."
+    if h == 12:
+        return "É meio-dia" + (mins if m else "") + "."
+    if h == 1:
+        return "É uma hora" + (mins if m else " em ponto") + "."
+    nome = "duas" if h == 2 else str(h)
+    return f"São {nome} horas" + (mins if m else " em ponto") + "."
+
+
+def dur_falada(seg: int) -> str:
+    h, resto = divmod(int(seg), 3600)
+    m, s = divmod(resto, 60)
+    partes = []
+    if h:
+        partes.append(f"{h} hora" + ("" if h == 1 else "s"))
+    if m:
+        partes.append(f"{m} minuto" + ("" if m == 1 else "s"))
+    if s and not h:
+        partes.append(f"{s} segundo" + ("" if s == 1 else "s"))
+    return " e ".join(partes) or "0 segundos"
+
+
+def _hora_dita(h: int, m: int) -> str:
+    if h == 0 and m == 0:
+        return "à meia-noite"
+    if h == 12 and m == 0:
+        return "ao meio-dia"
+    base = "à uma hora" if h == 1 else f"às {h} horas"
+    return base + (f" e {m} minutos" if m else "")
+
+
+def _quando_dito(ts: float) -> str:
+    alvo, agora = dt.datetime.fromtimestamp(ts), dt.datetime.now()
+    falta = ts - time.time()
+    if falta < 2 * 3600:
+        return "daqui a " + dur_falada(max(1, round(falta)))
+    dia = ""
+    if alvo.date() == agora.date() + dt.timedelta(days=1):
+        dia = " de amanhã"
+    elif alvo.date() != agora.date():
+        dia = f" do dia {alvo.day} de {MESES[alvo.month - 1]}"
+    return _hora_dita(alvo.hour, alvo.minute) + dia
+
+
+# -------------------------------------------------------------- Win32 básico
+_DLLS: dict = {}
+
+
+def _dll(nome: str):
+    """DLL própria (não a compartilhada do ctypes.windll), para fixar argtypes."""
+    if nome not in _DLLS:
+        _DLLS[nome] = ctypes.WinDLL(nome)  # type: ignore[attr-defined]
+    return _DLLS[nome]
+
+
+def _tecla(vk: int, vezes: int = 1) -> None:
+    u = _dll("user32")
+    flags = 1 if vk in _TECLAS_ESTENDIDAS else 0
+    for _ in range(vezes):
+        u.keybd_event(vk, 0, flags, 0)
+        u.keybd_event(vk, 0, flags | 2, 0)
+        if vezes > 1:
+            time.sleep(0.01)
+
+
+def _combo(*vks: int) -> None:
+    u = _dll("user32")
+    ext = {vk: 1 if vk in _TECLAS_ESTENDIDAS else 0 for vk in vks}
+    for vk in vks:
+        u.keybd_event(vk, 0, ext[vk], 0)
+    for vk in reversed(vks):
+        u.keybd_event(vk, 0, ext[vk] | 2, 0)
+
+
+_CF_UNICODETEXT = 13
+_GMEM_MOVEABLE = 0x0002
+
+
+def _abrir_area() -> bool:
+    u = _dll("user32")
+    u.OpenClipboard.argtypes = [ctypes.c_void_p]
+    for _ in range(20):  # outro programa pode estar com ela aberta por instantes
+        if u.OpenClipboard(None):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def ler_area() -> str | None:
+    """Texto da área de transferência (None se vazia ou se não for texto)."""
+    u, k = _dll("user32"), _dll("kernel32")
+    u.GetClipboardData.restype = ctypes.c_void_p
+    u.GetClipboardData.argtypes = [ctypes.c_uint]
+    k.GlobalLock.restype = ctypes.c_void_p
+    k.GlobalLock.argtypes = [ctypes.c_void_p]
+    k.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    if not _abrir_area():
+        return None
+    try:
+        h = u.GetClipboardData(_CF_UNICODETEXT)
+        if not h:
+            return None
+        p = k.GlobalLock(h)
+        if not p:
+            return None
+        try:
+            return ctypes.wstring_at(p)
+        finally:
+            k.GlobalUnlock(h)
+    finally:
+        u.CloseClipboard()
+
+
+def escrever_area(texto: str) -> None:
+    """Coloca texto (Unicode, com acentos) na área de transferência."""
+    u, k = _dll("user32"), _dll("kernel32")
+    k.GlobalAlloc.restype = ctypes.c_void_p
+    k.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    k.GlobalLock.restype = ctypes.c_void_p
+    k.GlobalLock.argtypes = [ctypes.c_void_p]
+    k.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    u.SetClipboardData.restype = ctypes.c_void_p
+    u.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    dados = (texto + "\0").encode("utf-16-le")
+    h = k.GlobalAlloc(_GMEM_MOVEABLE, len(dados))
+    if not h:
+        raise OSError("sem memória para a área de transferência")
+    p = k.GlobalLock(h)
+    ctypes.memmove(p, dados, len(dados))
+    k.GlobalUnlock(h)
+    if not _abrir_area():
+        raise OSError("área de transferência ocupada")
+    try:
+        u.EmptyClipboard()
+        if not u.SetClipboardData(_CF_UNICODETEXT, h):
+            raise OSError("não consegui escrever na área de transferência")
+    finally:
+        u.CloseClipboard()
+
+
+def colar_texto(texto: str) -> None:
+    """Cola texto na janela em primeiro plano (Ctrl+V) e restaura a área anterior."""
+    anterior = ler_area()
+    escrever_area(texto)
+    time.sleep(0.1)
+    _combo(VK_CONTROL, VK_V)
+    time.sleep(0.4)
+    if anterior is not None:
+        escrever_area(anterior)
+
+
+_GUID_PASTAS = {
+    "downloads": "374DE290-123F-4565-9164-39C4925E467B",
+    "documentos": "FDD39AD0-238F-46AF-ADB4-6C85480369C7",
+    "imagens": "33E28130-4E1E-4676-835A-98395C3BC3BB",
+    "area de trabalho": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
+    "musicas": "4BD8D571-6D19-48D3-BE97-422220080E43",
+    "videos": "18989B1D-99B5-455B-841C-AB7C74E4DDFC",
+    "capturas de tela": "B7BEDE81-DF94-4682-A7D8-57A52620B86F",   # Imagens\Screenshots (o Windows mostra "Capturas de Tela")
+}
+_PASTAS_PADRAO = {"downloads": "Downloads", "documentos": "Documents", "imagens": "Pictures",
+                  "area de trabalho": "Desktop", "musicas": "Music", "videos": "Videos",
+                  "capturas de tela": "Pictures/Screenshots"}
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort),
+                ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+
+def pasta_conhecida(chave: str) -> Path:
+    """Pasta do usuário respeitando OneDrive/redirecionamentos (Known Folders)."""
+    try:
+        g = uuid.UUID(_GUID_PASTAS[chave])
+        guid = _GUID(g.time_low, g.time_mid, g.time_hi_version,
+                     (ctypes.c_ubyte * 8)(*g.bytes[8:]))
+        shell, ole = _dll("shell32"), _dll("ole32")
+        shell.SHGetKnownFolderPath.argtypes = [ctypes.POINTER(_GUID), ctypes.c_ulong,
+                                               ctypes.c_void_p,
+                                               ctypes.POINTER(ctypes.c_void_p)]
+        ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ptr = ctypes.c_void_p()
+        if shell.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(ptr)) == 0:
+            try:
+                if ptr.value:
+                    return Path(ctypes.wstring_at(ptr.value))
+            finally:
+                ole.CoTaskMemFree(ptr)
+    except Exception as exc:
+        log(f"pasta_conhecida({chave}): {exc}")
+    return Path.home() / _PASTAS_PADRAO[chave]
+
+
+# ações com efeito no sistema ficam em funções pequenas (os testes trocam por simulações)
+def _abrir_pasta(caminho: Path | str) -> None:
+    subprocess.Popen(["explorer.exe", str(caminho)])
+
+
+def _abrir_uri(uri: str) -> None:
+    os.startfile(uri)  # type: ignore[attr-defined]
+
+
+def _desligamento(*args: str) -> None:
+    subprocess.run(["shutdown", *args], check=False,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _suspender() -> None:
+    _dll("powrprof").SetSuspendState(0, 1, 0)
+
+
+def _bloquear() -> None:
+    _dll("user32").LockWorkStation()
+
+
+def _tirar_print() -> Path:
+    from PIL import ImageGrab  # type: ignore[import-not-found]  # vem do uv --with pillow
+
+    destino = pasta_conhecida("imagens") / "Jarvis"
+    destino.mkdir(parents=True, exist_ok=True)
+    arq = destino / f"print-{dt.datetime.now():%Y%m%d-%H%M%S}.png"
+    ImageGrab.grab(all_screens=True).save(arq)
+    return arq
+
+
+# ------------------------------------------------------------------- HTTP
+def _http(metodo: str, url: str, *, cabecalhos: dict | None = None, corpo=None,
+          formulario: dict | None = None, timeout: float = 10):
+    """(status, json|None). Erros HTTP viram status; falha de rede levanta OSError."""
+    dados = None
+    cab = {"User-Agent": "JarvisEscuta/1.0", **(cabecalhos or {})}
+    if formulario is not None:
+        dados = urllib.parse.urlencode(formulario).encode()
+        cab["Content-Type"] = "application/x-www-form-urlencoded"
+    elif corpo is not None:
+        dados = json.dumps(corpo).encode()
+        cab["Content-Type"] = "application/json"
+    elif metodo in ("PUT", "POST"):
+        dados = b""  # a API do Spotify exige Content-Length
+    req = urllib.request.Request(url, data=dados, headers=cab, method=metodo)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            bruto, status = r.read(), r.status
+    except urllib.error.HTTPError as e:
+        bruto, status = e.read(), e.code
+    try:
+        return status, (json.loads(bruto) if bruto else None)
+    except ValueError:
+        return status, None
+
+
+# ---------------------------------------------------------------- confirmação
+def confirmar(ctx: Contexto, pergunta: str) -> bool:
+    ctx.falar(f"{pergunta} Diga sim ou não.")
+    resposta = norm(ctx.ouvir() or "")
+    if re.search(r"\b(?:nao|cancela|cancelar|nunca|negativo|talvez|acho|sei la|duvida)\b", resposta):
+        return False
+    return bool(re.search(r"\b(?:sim|confirmo|confirma|claro|positivo|certeza|pode sim|"
+                          r"pode (?:desligar|reiniciar|suspender|apagar|limpar|esvaziar|fazer))\b", resposta))
+
+
+def _jogo_competitivo() -> str | None:
+    try:
+        import jarvis_hud
+
+        return jarvis_hud.jogo_aberto()
+    except Exception:
+        return None
+
+
+_CANCELA_FECHAR = r"\b(?:nenhum|nenhuma|nada|cancela|cancelar|deixa|esquece|nao)\b"
+
+
+# pedidos curtos de ação no PC que nenhum comando reconheceu: NÃO podem ir para o modelo de conversa,
+# senão ele inventa "já minimizei" sem ter feito nada
+# só a forma de ORDEM ou infinitivo (fecha/feche/fechar): "fechado", "desligou na minha cara",
+# "bloqueou meu número", "mutuamente" são conversa e vão para o modelo
+_VERBOS_ACAO = (r"^(?:minimiz(?:a|e|ar)|maximiz(?:a|e|ar)|restaur(?:a|e|ar)|fech(?:a|e|ar)|encerr(?:a|e|ar)|"
+                r"bloque(?:ia|ie|ar)|reinici(?:a|e|ar)|deslig(?:a|ue|ar)|suspend(?:e|er)|suspenda|"
+                r"hibern(?:a|e|ar)|mut(?:a|e|ar)|desmut(?:a|e|ar))\b")
+
+
+def parece_pedido_de_acao(f: Fala) -> bool:
+    t = f.t
+    if len(t.split()) > 9:
+        return False
+    if re.match(_VERBOS_ACAO, t):
+        return True
+    return bool(re.match(r"^(?:aument|diminu|abaix|baix|sob|elev|reduz)\w*", t) and re.search(r"\b(?:volume|som)\b", t))
+
+
+MSG_NAO_ENTENDI_ACAO = ("Não entendi esse comando, então não fiz nada. Tente de outro jeito, por exemplo: "
+                        "minimiza o Chrome, ou diga: o que você sabe fazer.")
+
+
+def _perguntar_o_que_fechar(ctx: Contexto, aba: bool = False) -> str:
+    """"Fecha a janela" / "fecha a aba" sem dizer qual: pergunta, ouve e reaproveita os comandos de
+    fechar por nome (fecha o chrome), por jogo (fecha o Helldivers) ou por aba (fecha a aba do YouTube)."""
+    ctx.falar("Qual aba você quer fechar? Diga o site, por exemplo: YouTube." if aba
+              else "Qual aplicativo você quer fechar?")
+    resp = (ctx.ouvir() or "").strip()
+    n = norm(resp)
+    if not n:
+        return "Não ouvi, não fechei nada."
+    if re.search(_CANCELA_FECHAR, n):
+        return "Ok, não fechei nada."
+    if re.search(r"\bjanela\b", n) or n in ("aba", "a aba", "essa aba"):
+        return "Preciso do nome do programa ou do site. Por exemplo: fecha o Chrome, ou fecha a aba do YouTube."
+    sem_artigo = re.sub(r"^(?:o|a|os|as|do|da|de|no|na) ", "", n)
+    if aba:
+        frase = f"fecha a aba do {sem_artigo}"
+    elif re.match(r"^(?:(?:a|essa|esta|uma) )?aba\b", n):
+        frase = f"fecha {n}"
+    else:
+        frase = f"fecha o {sem_artigo}"
+    return tratar(Fala(frase), ctx) or "Não entendi qual aplicativo. Não fechei nada."
+
+
+def _tela_cheia() -> bool:
+    """Jogo competitivo aberto ou app em tela cheia na frente (mesma checagem que esconde o pop-up)."""
+    try:
+        import jarvis_hud
+
+        return jarvis_hud._app_em_tela_cheia()
+    except Exception:
+        return False
+
+
+def guarda_jogo(ctx: Contexto, o_que: str) -> bool:
+    """Com Helldivers 2 / Rainbow Six abertos, ações que mexem em janelas pedem confirmação."""
+    try:
+        import jarvis_hud
+
+        jogo = jarvis_hud.jogo_aberto()
+    except Exception:
+        jogo = None
+    if not jogo:
+        return True
+    return confirmar(ctx, f"{jogo} está aberto e {o_que} pode te tirar da partida. Quer mesmo?")
+
+
+# ============================================================ SPOTIFY
+SPOTIFY_REDIRECT = "http://127.0.0.1:8888/callback"
+SPOTIFY_ESCOPOS = ("user-read-playback-state user-modify-playback-state "
+                   "user-read-currently-playing playlist-read-private user-library-modify")
+_AJUDA_SPOTIFY = "Rode no terminal: jarvis-escuta --spotify (precisa do Spotify Premium)."
+
+
+class Spotify:
+    """Web API do Spotify com OAuth PKCE (sem client secret)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def _ler(self) -> dict | None:
+        try:
+            return json.loads(ARQ_SPOTIFY.read_text("utf-8"))
+        except Exception:
+            return None
+
+    def _gravar(self, d: dict) -> None:
+        ARQ_SPOTIFY.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ARQ_SPOTIFY.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, indent=2), "utf-8")
+        os.replace(tmp, ARQ_SPOTIFY)
+
+    def configurado(self) -> bool:
+        d = self._ler()
+        return bool(d and d.get("refresh_token") and d.get("client_id"))
+
+    def token(self, forcar: bool = False) -> str | None:
+        with self._lock:
+            d = self._ler()
+            if not d or not d.get("refresh_token"):
+                return None
+            if not forcar and d.get("expires_at", 0) - 60 > time.time():
+                return d["access_token"]
+            st, r = _http("POST", "https://accounts.spotify.com/api/token", formulario={
+                "grant_type": "refresh_token", "refresh_token": d["refresh_token"],
+                "client_id": d["client_id"]})
+            if st != 200 or not r or "access_token" not in r:
+                log(f"Spotify: não consegui renovar o token ({st}). {_AJUDA_SPOTIFY}")
+                return None
+            d["access_token"] = r["access_token"]
+            d["expires_at"] = time.time() + int(r.get("expires_in", 3600))
+            if r.get("refresh_token"):
+                d["refresh_token"] = r["refresh_token"]
+            self._gravar(d)
+            return d["access_token"]
+
+    def api(self, metodo: str, caminho: str, params: dict | None = None, corpo=None):
+        url = "https://api.spotify.com/v1" + caminho
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        for tentativa in (0, 1):
+            tk = self.token(forcar=tentativa == 1)
+            if not tk:
+                return 401, None
+            st, r = _http(metodo, url, cabecalhos={"Authorization": "Bearer " + tk}, corpo=corpo)
+            if st != 401:
+                return st, r
+        return 401, None
+
+    def dispositivo(self, abrir: bool = True) -> str | None:
+        """id do dispositivo para tocar: o computador; abre o Spotify se preciso."""
+        limite = time.time() + (25 if abrir else 0)
+        tentou_abrir = False
+        while True:
+            st, r = self.api("GET", "/me/player/devices")
+            lista = (r or {}).get("devices") or [] if st == 200 else []
+            # só o computador ou um dispositivo já ativo: nunca "o primeiro da lista" (pode ser uma
+            # caixa Alexa/Echo da casa). Sem isso, abre o app do Spotify e espera ele aparecer.
+            aptos = [d for d in lista if d.get("type") == "Computer" or d.get("is_active")]
+            if aptos:
+                return sorted(aptos, key=lambda d: (d.get("type") != "Computer", not d.get("is_active")))[0]["id"]
+            if time.time() >= limite:
+                return None
+            if not tentou_abrir:
+                tentou_abrir = True
+                if _jogo_competitivo():  # não abre o app do Spotify por cima do jogo
+                    return None
+                try:
+                    _abrir_uri("spotify:")
+                except OSError:
+                    return None
+            time.sleep(2)
+
+    def tocar(self, *, contexto: str | None = None, faixas: list | None = None) -> str:
+        """'ok', 'premium', 'sem_dispositivo' ou 'erro'."""
+        corpo = {"context_uri": contexto} if contexto else {"uris": faixas}
+        params: dict = {}
+        for _ in range(2):
+            st, _r = self.api("PUT", "/me/player/play", params=params or None, corpo=corpo)
+            if st in (200, 202, 204):
+                return "ok"
+            if st == 403:
+                return "premium"
+            if st == 404:
+                disp = self.dispositivo()
+                if not disp:
+                    return "sem_dispositivo"
+                params = {"device_id": disp}
+                continue
+            log(f"Spotify: play devolveu {st}")
+            return "erro"
+        return "erro"
+
+    def buscar(self, consulta: str, tipos: str, limite: int = 5) -> dict:
+        st, r = self.api("GET", "/search", {"q": consulta, "type": tipos, "limit": limite})
+        return r or {} if st == 200 else {}
+
+    def minhas_playlists(self) -> list:
+        saida, offset = [], 0
+        while offset < 200:
+            st, r = self.api("GET", "/me/playlists", {"limit": 50, "offset": offset})
+            itens = [p for p in ((r or {}).get("items") or []) if p] if st == 200 else []
+            saida += itens
+            if len(itens) < 50:
+                break
+            offset += 50
+        return saida
+
+    def tocando(self) -> dict | None:
+        st, r = self.api("GET", "/me/player/currently-playing")
+        return r if st == 200 and r and r.get("item") else None
+
+
+SPOT = Spotify()
+
+
+def configurar_spotify(client_id: str | None = None) -> int:
+    """jarvis-escuta --spotify: pede o Client ID e faz o login (OAuth PKCE)."""
+    import webbrowser
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    print("\n=== Configurar o Spotify no Jarvis (precisa do Spotify Premium) ===")
+    print("1) Abra https://developer.spotify.com/dashboard e clique em 'Create app'.")
+    print(f"2) Em Redirect URI coloque exatamente: {SPOTIFY_REDIRECT}")
+    print("3) Marque 'Web API', salve e copie o Client ID (Settings).\n")
+    antigo = ""
+    try:
+        antigo = json.loads(ARQ_SPOTIFY.read_text("utf-8")).get("client_id", "")
+    except Exception:
+        pass
+    cid = (client_id or "").strip() or input(
+        f"Client ID{f' [Enter = {antigo}]' if antigo else ''}: ").strip() or antigo
+    if not cid:
+        print("Sem Client ID. Cancelado.")
+        return 1
+
+    verificador = secrets.token_urlsafe(64)[:96]
+    desafio = base64.urlsafe_b64encode(
+        hashlib.sha256(verificador.encode()).digest()).rstrip(b"=").decode()
+    estado = secrets.token_urlsafe(16)
+    url = "https://accounts.spotify.com/authorize?" + urllib.parse.urlencode({
+        "client_id": cid, "response_type": "code", "redirect_uri": SPOTIFY_REDIRECT,
+        "scope": SPOTIFY_ESCOPOS, "code_challenge_method": "S256",
+        "code_challenge": desafio, "state": estado})
+
+    recebido: dict = {}
+
+    class Rota(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            p = urllib.parse.urlparse(self.path)
+            if p.path != "/callback":
+                self.send_response(404)
+                self.end_headers()
+                return
+            recebido.update({k: v[0] for k, v in urllib.parse.parse_qs(p.query).items()})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write("<h2>Pronto! Pode fechar esta aba e voltar ao terminal.</h2>"
+                             .encode("utf-8"))
+
+        def log_message(self, format, *args):  # noqa: A002  silencia o servidor
+            pass
+
+    try:
+        srv = HTTPServer(("127.0.0.1", 8888), Rota)
+    except OSError as exc:
+        print(f"Não consegui abrir a porta 8888 ({exc}). Feche o que usa essa porta e tente de novo.")
+        return 1
+    srv.timeout = 1
+    print("Abrindo o navegador para você autorizar... (5 minutos de prazo)")
+    webbrowser.open(url)
+    fim = time.time() + 300
+    while not recebido and time.time() < fim:
+        srv.handle_request()
+    srv.server_close()
+
+    if recebido.get("error") or recebido.get("state") != estado or "code" not in recebido:
+        print(f"Autorização não concluída: {recebido.get('error', 'sem resposta')}.")
+        return 1
+    st, r = _http("POST", "https://accounts.spotify.com/api/token", formulario={
+        "grant_type": "authorization_code", "code": recebido["code"],
+        "redirect_uri": SPOTIFY_REDIRECT, "client_id": cid, "code_verifier": verificador})
+    if st != 200 or not r or "refresh_token" not in r:
+        print(f"O Spotify recusou o login ({st}): {r}")
+        return 1
+    SPOT._gravar({"client_id": cid, "access_token": r["access_token"],
+                  "refresh_token": r["refresh_token"],
+                  "expires_at": time.time() + int(r.get("expires_in", 3600))})
+    st, eu = SPOT.api("GET", "/me")
+    nome = (eu or {}).get("display_name") or "(sem nome)"
+    plano = (eu or {}).get("product", "desconhecido")
+    print(f"\nPronto! Conectado como {nome} (plano: {plano}).")
+    if plano not in ("premium", "desconhecido"):
+        print("Atenção: sem Premium o Spotify bloqueia o controle de reprodução pela API.")
+    print(f"Tokens salvos em {ARQ_SPOTIFY} (renovam sozinhos).")
+    return 0
+
+
+def titulo_spotify() -> str | None:
+    """None = Spotify sem janela; "" = pausado; "Artista - Música" = tocando."""
+    import psutil
+
+    u = _dll("user32")
+    achados: list = []
+    ENUM = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+    def cb(hwnd, _l):
+        pid = ctypes.c_ulong()
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        try:
+            if psutil.Process(pid.value).name().lower() != "spotify.exe":
+                return 1
+        except psutil.Error:
+            return 1
+        n = u.GetWindowTextLengthW(hwnd)
+        if n:
+            buf = ctypes.create_unicode_buffer(n + 1)
+            u.GetWindowTextW(hwnd, buf, n + 1)
+            achados.append((bool(u.IsWindowVisible(hwnd)), buf.value))
+        return 1
+
+    u.EnumWindows.argtypes = [ENUM, ctypes.c_void_p]
+    u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    u.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+    u.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    u.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    u.EnumWindows(ENUM(cb), None)
+    visiveis = [t for v, t in achados if v]
+    if not achados:
+        return None
+    for t in visiveis:
+        if " - " in t:
+            return t
+    return ""
+
+
+def _melhor_nome(consulta: str, itens: list, corte: float = 0.6):
+    """Item (dict com 'name') cujo nome mais se parece com a consulta."""
+    q = norm(consulta)
+    melhor, nota = None, 0.0
+    for it in itens:
+        if not it or not it.get("name"):
+            continue
+        n = norm(it["name"])
+        s = 1.0 if n == q else 0.9 if (q in n or n in q) and min(len(q), len(n)) >= 3 \
+            else difflib.SequenceMatcher(None, q, n).ratio()
+        if s > nota:
+            melhor, nota = it, s
+    return melhor if nota >= corte else None
+
+
+def _controle(acao: str) -> str:
+    """pausa/continua/proxima/anterior: API se configurada, senão tecla de mídia."""
+    rotas = {"pausa": ("PUT", "/me/player/pause"), "continua": ("PUT", "/me/player/play"),
+             "proxima": ("POST", "/me/player/next"), "anterior": ("POST", "/me/player/previous")}
+    teclas = {"proxima": VK_PROXIMA, "anterior": VK_ANTERIOR}
+    if SPOT.configurado():
+        st, _r = SPOT.api(*rotas[acao])
+        if st in (200, 202, 204):
+            return "ok"
+        if st == 403 and acao in ("pausa", "continua"):
+            return "ja"  # já estava pausado/tocando
+    if acao in teclas:
+        _tecla(teclas[acao])
+        return "ok"
+    # a tecla Play/Pausa alterna; só aperta se o estado do Spotify pedir
+    titulo = titulo_spotify()
+    tocando = bool(titulo)
+    if titulo is not None and tocando == (acao == "continua"):
+        return "ja"
+    _tecla(VK_PLAY_PAUSA)
+    return "ok"
+
+
+_RE_PAUSA = r"^(?:paus[ae]r?|par[ae]r?|pare|interromp[ae]r?)(?: (?:a|o|essa|esta))*(?: musica| spotify| som| tudo)?$"
+_RE_CONTINUA = (r"^(?:continu[ae]r?|retom[ae]r?|despaus[ae]r?|play|(?:da|dar) play|volt[ae]r? a tocar|segue|reproduz(?:[ai]r?)?)"
+                # "play no spotify", "dá play na música", e o "play with spotify" que o Whisper escreve quando ouve "play no"
+                r"(?: (?:a|o|no|na|em|do|da|with|pelo|pela))*(?: tocar| musica| spotify| som)?$")
+_RE_PROXIMA = (r"^(?:(?:pul[ae]r?|pass[ae]r?|avanc[ae]r?|troc[ae]r?)(?: (?:de|a|essa|esta|o|para|pra))*"
+               r"(?: (?:proxima|musica|faixa))*|(?:va|vai|ir)(?: (?:para|pra|a|ao))* proxima(?: musica| faixa)?|"
+               r"proxima(?: musica| faixa)?|musica seguinte)$")
+_RE_ANTERIOR = (r"^(?:volt[ae]r?(?: (?:a|essa|esta|para|pra|ao|na|uma|um))*(?: (?:musica|faixa|anterior))+|"
+                r"(?:musica |faixa )?anterior)$")
+_RE_QUAL = (r"^(?:(?:que|qual) (?:e )?(?:a )?(?:musica|faixa|som)(?: e)?"
+            r"(?: essa| esta| que esta tocando| que ta tocando| tocando| agora)*|"
+            r"(?:quem canta|qual (?:e )?o artista)(?: essa| esta| essa musica| dessa musica)?|"
+            r"o que (?:esta|ta) tocando)$")
+_RE_TOCA = (r"^(?P<v>toc[ae]r?|toque|(?:coloc[ae]r?|bot[ae]r?|ponh[ae]|poe)(?: (?:para|pra) tocar)?)"
+            r"\s+(?P<r>.+)$")
+_RE_TROCA_PL = (r"^(?:troc[ae]r?|mud[ae]r?|alter[ae]r?)(?: (?:a|de|para|pra|na|o|pela|pra))* "
+                r"playlist (?:(?:para|pra|de|do|da|chamada|a|o) )*(.+)$")
+_RE_ALEATORIO = r"^(?:(des)?(?:ativ[ae]r?|lig[ae]r?|coloc[ae]r?|bot[ae]r?|tir[ae]r?) )?(?:o )?(?:modo )?aleatorio$"
+_RE_CURTIR = r"^(?:curt[ae]r?|favorit[ae]r?|salv[ae]r?)(?: (?:essa|esta|a))? musica(?: nos favoritos| na biblioteca)?$"
+
+
+def _busca_sem_api(consulta: str, ctx: Contexto) -> str:
+    if not guarda_jogo(ctx, "abrir o Spotify"):
+        return "Ok, não abri."
+    _abrir_uri("spotify:search:" + urllib.parse.quote(consulta))
+    return f"Abri a busca de {consulta} no Spotify."
+
+
+def _spotify(f: Fala, ctx: Contexto) -> str | None:
+    t = f.t
+    if re.match(_RE_PAUSA, t):
+        return {"ok": "", "ja": "Já está pausado."}[_controle("pausa")]
+    if re.match(_RE_CONTINUA, t):
+        return {"ok": "", "ja": "Já está tocando."}[_controle("continua")]
+    if re.match(_RE_PROXIMA, t):
+        _controle("proxima")
+        return ""
+    if re.match(_RE_ANTERIOR, t):
+        _controle("anterior")
+        return ""
+    if re.match(_RE_QUAL, t):
+        return _qual_musica()
+    m = re.match(_RE_ALEATORIO, t)
+    if m:
+        if not SPOT.configurado():
+            return "O modo aleatório precisa da API do Spotify. " + _AJUDA_SPOTIFY
+        ligar = "true" if not m.group(1) and not t.startswith(("tira", "tire")) else "false"
+        st, _r = SPOT.api("PUT", "/me/player/shuffle", {"state": ligar})
+        if st in (200, 202, 204):
+            return "Aleatório ligado." if ligar == "true" else "Aleatório desligado."
+        return "Não consegui mudar o modo aleatório."
+    if re.match(_RE_CURTIR, t):
+        if not SPOT.configurado():
+            return "Para curtir músicas eu preciso da API do Spotify. " + _AJUDA_SPOTIFY
+        atual = SPOT.tocando()
+        if not atual:
+            return "Não há nada tocando agora."
+        st, _r = SPOT.api("PUT", "/me/library", {"uris": atual["item"]["uri"]})
+        if st in (200, 201, 204):
+            return f"Curti {atual['item']['name']}."
+        return "Não consegui curtir essa música."
+
+    m = re.match(_RE_TROCA_PL, t)
+    if m:
+        return _tocar_playlist(f.original(m.start(1), m.end(1)), ctx)
+
+    m = re.match(_RE_TOCA, t)
+    if not m or "youtube" in t:
+        return None
+    resto = re.sub(r" (?:pra|para) tocar$", "", m.group("r"))
+    base = m.start("r")
+    verbo_toca = m.group("v").startswith("toc") or "tocar" in m.group("v")
+    if not verbo_toca and not re.search(r"\b(?:playlist|musicas?|som|album|cancao)\b", resto):
+        return None  # "coloca o chrome", "bota ..." etc. não são música
+
+    def orig(mm, g=1):
+        return f.original(base + mm.start(g), base + mm.end(g))
+
+    mm = re.match(r"^(?:(?:a|o|uma|um|minha|meu|essa|aquela) )*playlist "
+                  r"(?:(?:de|do|da|chamada|chamado|para|pra|que se chama) )*(.+)$", resto)
+    if mm:
+        return _tocar_playlist(orig(mm), ctx)
+    mm = re.match(r"^(?:(?:as|os|a|o|uma|um|umas|uns) )?(?:musicas?|sons?|algo|coisas?|cancoes) "
+                  r"(?:(?:do|da|de|dos|das) )(.+)$", resto)
+    if mm:
+        return _tocar_artista(orig(mm), ctx)
+    mm = re.match(r"^(?:(?:o|um) )?album (?:(?:do|da|de|chamado) )?(.+)$", resto)
+    if mm:
+        return _tocar_album(orig(mm), ctx)
+    mm = re.match(r"^(?:(?:a|o|uma|um) )?(?:musica|faixa|cancao) (.+)$", resto)
+    if mm:
+        return _tocar_faixa(orig(mm), ctx)
+    if re.fullmatch(r"(?:(?:a|o|uma|um|alguma) )?(?:musica|som|spotify)", resto):
+        _controle("continua")
+        return ""
+    return _tocar_faixa(f.original(base, base + len(resto)), ctx, artista_ok=True)
+
+
+def _qual_musica() -> str:
+    if SPOT.configurado():
+        atual = SPOT.tocando()
+        if atual:
+            item = atual["item"]
+            artistas = ", ".join(a["name"] for a in item.get("artists", []))
+            return f"Está tocando {item['name']}, de {artistas}."
+    titulo = titulo_spotify()
+    if titulo:
+        artista, musica = titulo.split(" - ", 1)
+        return f"Está tocando {musica}, de {artista}."
+    if titulo == "":
+        return "O Spotify está aberto, mas não há nada tocando."
+    return "Não encontrei o Spotify tocando."
+
+
+def _resultado_tocar(estado: str, o_que: str) -> str:
+    if estado == "ok":
+        return f"Tocando {o_que}."
+    if estado == "premium":
+        return "O Spotify só deixa controlar a reprodução pelo Jarvis com o plano Premium."
+    if estado == "sem_dispositivo":
+        return "Não achei um dispositivo do Spotify. Abra o Spotify no computador e tente de novo."
+    return "O Spotify não aceitou o comando."
+
+
+def _tocar_playlist(nome: str, ctx: Contexto) -> str:
+    nome = nome.strip(" .,!?")
+    if not SPOT.configurado():
+        return _busca_sem_api(nome, ctx) + " Para tocar direto, " + _AJUDA_SPOTIFY.lower()
+    pl = _melhor_nome(nome, SPOT.minhas_playlists())
+    if not pl:
+        achadas = SPOT.buscar(nome, "playlist").get("playlists", {}).get("items") or []
+        pl = _melhor_nome(nome, achadas, corte=0.4) or next((p for p in achadas if p), None)
+    if not pl:
+        return f"Não achei uma playlist chamada {nome}."
+    return _resultado_tocar(SPOT.tocar(contexto=pl["uri"]), f"a playlist {pl['name']}")
+
+
+def _tocar_artista(nome: str, ctx: Contexto) -> str:
+    nome = nome.strip(" .,!?")
+    if not SPOT.configurado():
+        return _busca_sem_api(nome, ctx) + " Para tocar direto, " + _AJUDA_SPOTIFY.lower()
+    arts = SPOT.buscar(nome, "artist").get("artists", {}).get("items") or []
+    art = _melhor_nome(nome, arts, corte=0.5) or next((a for a in arts if a), None)
+    if not art:
+        return f"Não achei o artista {nome}."
+    return _resultado_tocar(SPOT.tocar(contexto=art["uri"]), f"músicas de {art['name']}")
+
+
+def _tocar_album(nome: str, ctx: Contexto) -> str:
+    nome = nome.strip(" .,!?")
+    if not SPOT.configurado():
+        return _busca_sem_api(nome, ctx) + " Para tocar direto, " + _AJUDA_SPOTIFY.lower()
+    albuns = SPOT.buscar(nome, "album").get("albums", {}).get("items") or []
+    alb = next((a for a in albuns if a), None)
+    if not alb:
+        return f"Não achei o álbum {nome}."
+    return _resultado_tocar(SPOT.tocar(contexto=alb["uri"]), f"o álbum {alb['name']}")
+
+
+def _tocar_faixa(consulta: str, ctx: Contexto, artista_ok: bool = False) -> str:
+    consulta = consulta.strip(" .,!?")
+    if not SPOT.configurado():
+        return _busca_sem_api(consulta, ctx) + " Para tocar direto, " + _AJUDA_SPOTIFY.lower()
+    res = SPOT.buscar(consulta, "track,artist" if artista_ok else "track")
+    if artista_ok:  # "toca Imagine Dragons": se o nome bate com um artista, toca o artista
+        art = _melhor_nome(consulta, (res.get("artists") or {}).get("items") or [], corte=0.85)
+        if art:
+            return _resultado_tocar(SPOT.tocar(contexto=art["uri"]), f"músicas de {art['name']}")
+    faixas = [x for x in (res.get("tracks") or {}).get("items") or [] if x]
+    if not faixas:
+        return f"Não achei {consulta} no Spotify."
+    top = faixas[0]
+    artistas = ", ".join(a["name"] for a in top.get("artists", [])[:2])
+    return _resultado_tocar(SPOT.tocar(faixas=[top["uri"]]), f"{top['name']}, de {artistas}")
+
+
+# ========================================================= CONTROLE DO PC
+def _definir_volume(alvo: int) -> str:
+    alvo = max(0, min(100, alvo))
+    _tecla(VK_VOL_BAIXO, 50)
+    if alvo >= 2:
+        _tecla(VK_VOL_CIMA, alvo // 2)
+    return f"Volume em {alvo} por cento."
+
+
+def _pc(f: Fala, ctx: Contexto) -> str | None:
+    t = f.t
+    m = re.match(r"^(?:[a-z]+ )?(?:o )?(?:volume|som)(?: do (?:pc|computador))? "
+                 r"(?:(?:em|para|pra|no|a) )?(\d{1,3})(?: por cento)?$", t)
+    if m:
+        return _definir_volume(int(m.group(1)))
+    # "aumenta o som do computador para 40" / "...para" (a fala cortou antes do número): com número ajusta; sem número pergunta
+    m = re.match(r"^(?:aument[ae]r?|sob[ae]r?|elev[ae]r?|abaix[ae]r?|diminu[ia]r?|baix[ae]r?|reduz[ia]r?|mud[ae]r?|ajust[ae]r?|"
+                 r"coloc[ae]r?|deix[ae]r?)(?: o)? (?:volume|som)(?: do (?:pc|computador|windows))? (?:para|pra|em|ate|a)"
+                 r"(?: (\d{1,3}))?(?: por cento)?$", t)
+    if m:
+        if m.group(1):
+            return _definir_volume(int(m.group(1)))
+        ctx.falar("Para quantos por cento?")
+        num = re.search(r"\b(\d{1,3})\b", Fala(ctx.ouvir() or "").t)
+        return _definir_volume(int(num.group(1))) if num else "Não entendi o número. Diga, por exemplo: volume em 30."
+    if re.match(r"^(?:[a-z]+ )?(?:o )?(?:volume|som)(?: do (?:pc|computador))? (?:(?:no|ao|para o|pro) )?(?:maximo|maxima)$", t):
+        _tecla(VK_VOL_CIMA, 50)
+        return "Volume no máximo."
+    if re.match(r"^(?:[a-z]+ )?(?:o )?(?:volume|som)(?: do (?:pc|computador))? (?:(?:no|ao|para o|pro) )?(?:minimo|minima)$", t):
+        _tecla(VK_VOL_BAIXO, 50)
+        return "Volume no mínimo."
+    _modif = r"(?: (?:um pouco|um pouquinho|bastante|muito|mais))*"
+    _pcs = r"(?: do (?:pc|computador|windows))?"
+    if re.match(rf"^(?:aument[ae]r?|sob[ae]r?|elev[ae]r?){_modif}(?: o)? (?:volume|som){_pcs}{_modif}$|"
+                r"^(?:mais|mais um pouco) (?:volume|som|alto)$|^(?:volume|som) mais alto$", t):
+        _tecla(VK_VOL_CIMA, 10 if re.search(r"bastante|muito", t) else 5)
+        return ""
+    if re.match(rf"^(?:abaix[ae]r?|diminu[ia]r?|baix[ae]r?|reduz[ia]r?){_modif}(?: o)? (?:volume|som){_pcs}{_modif}$|"
+                r"^menos (?:volume|som)$|^mais baixo$|^(?:volume|som) mais baixo$", t):
+        _tecla(VK_VOL_BAIXO, 10 if re.search(r"bastante|muito", t) else 5)
+        return ""
+    if re.match(r"^(?:desmut[ae]r?|tir[ae]r? (?:o )?mudo|sa[ia]r? do mudo|"
+                r"volt[ae]r? (?:com )?o (?:som|audio)|lig[ae]r? o (?:som|audio)|"
+                r"reativ[ae]r? o (?:som|audio)|ativ[ae]r? o (?:som|audio)|devolv[ae]r? o (?:som|audio))$", t):
+        _tecla(VK_VOL_CIMA)  # subir o volume também tira do mudo
+        return ""
+    if re.match(r"^(?:mut[ae]r?|silenci[ae]r?|sem som|(?:tir[ae]r?|cort[ae]r?|desativ[ae]r?|deslig[ae]r?) o (?:som|audio))"
+                r"(?: o)?(?: som| volume| tudo| o pc| o computador)?$", t):
+        _tecla(VK_MUDO)
+        return ""
+
+    if re.match(r"^(?:bloque(?:ar|ia|ie)|trav(?:ar|a|e))(?: (?:a|o|minha|meu))*(?: tela| pc| computador| windows)?$", t):
+        if not guarda_jogo(ctx, "bloquear a tela"):
+            return "Ok, não bloqueei."
+        _bloquear()
+        return ""
+    if re.match(r"^cancel[ae]r?(?: o)? (?:desligamento|reinicio|reinicializacao|shutdown)$", t):
+        _desligamento("/a")
+        return "Cancelado."
+    if re.match(r"^deslig[ae]r?(?: (?:o|meu|a))* (?:computador|pc|maquina|windows)$", t):
+        if not confirmar(ctx, "Tem certeza que quer desligar o computador?"):
+            return "Ok, não vou desligar."
+        _desligamento("/s", "/t", "60")
+        return "Desligando em 1 minuto. Diga cancelar desligamento para cancelar."
+    if re.match(r"^(?:reinici[ae]r?|reboot)(?: (?:o|meu|a))*(?: computador| pc| maquina| windows)?$", t):
+        if not confirmar(ctx, "Tem certeza que quer reiniciar o computador?"):
+            return "Ok, não vou reiniciar."
+        _desligamento("/r", "/t", "60")
+        return "Reiniciando em 1 minuto. Diga cancelar desligamento para cancelar."
+    if re.match(r"^(?:suspend[ae]r?|hibern[ae]r?)(?: (?:o|meu|a))*(?: computador| pc| maquina)?$|"
+                r"^(?:coloc[ae]r?|bot[ae]r?|mand[ae]r?)(?: (?:o|a))* (?:pc|computador|maquina) (?:para|pra) dormir$|"
+                r"^(?:entr[ae]r?|coloc[ae]r?|bot[ae]r?|ir)(?: (?:o|no|em|para|pra|meu))*"
+                r"(?: pc| computador)?(?: (?:o|no|em|para|pra))* modo de suspensao$", t):
+        if not confirmar(ctx, "Tem certeza que quer suspender o computador?"):
+            return "Ok, não vou suspender."
+        _suspender()
+        return ""
+
+    if re.match(r"^(?:mostr[ae]r?|ver|ir para|va para|volt[ae]r? para)(?: (?:a|para a))* area de trabalho$|"
+                r"^(?:minimiz[ae]r?|escond[ae]r?)(?: (?:tudo|todos|todas|os|as))*"
+                r"(?: (?:programas|aplicativos|apps|janelas))?$", t):
+        if not guarda_jogo(ctx, "mostrar a área de trabalho"):
+            return "Ok, deixei como está."
+        _combo(VK_LWIN, VK_D)
+        return ""
+    if re.match(r"^(?:tir[ae]r?|faz|fazer|captur[ae]r?|bat[ae]r?)(?: (?:um|uma))* "
+                r"(?:print|captura de tela|screenshot|foto da tela|print da tela)$|"
+                r"^print(?:a|ar|e)(?: (?:a|minha))* tela$", t):
+        arq = _tirar_print()
+        return f"Print salvo na pasta Imagens, em Jarvis."
+    if re.match(r"^fech[ae]r?(?: (?:essa|esta|a|aquela))* janela(?: atual| da frente)?$|^(?:fech[ae]r?|fecha isso|fecha esse|fecha essa)$", t):
+        return _perguntar_o_que_fechar(ctx)  # nunca Alt+F4 às cegas: pergunta qual aplicativo
+    return None
+
+
+# ============================================================== DITAR
+_RE_LLM_TEXTO = (r"^(?:escrev[ae]r?|redij[ao]r?|elabor[ae]r?|cri[ae]r?|faz|fazer|ger[ae]r?|mont[ae]r?)"
+                 r"(?: (?:para|pra) mim)?(?: (?:um|uma|o|a))? ?(?:novo |nova )?"
+                 r"(?:e mail|email|mensagem|texto|recado|resposta|carta|bilhete|post|legenda|poema|resumo|paragrafo)\b")
+_INSTR_REDACAO = ("Você é um assistente de redação. Escreva em português do Brasil exatamente o "
+                  "texto pedido, pronto para enviar. Responda só com o texto final: sem "
+                  "explicações, sem comentários para o usuário, sem títulos como 'Aqui está', "
+                  "sem markdown e sem aspas. Não invente nomes de pessoas.")
+
+
+def _limpar_llm(texto: str) -> str:
+    texto = re.sub(r"<think>.*?</think>", "", texto or "", flags=re.S)
+    texto = re.sub(r"^```\w*\n?|\n?```$", "", texto.strip())
+    return texto.strip()
+
+
+def _ditar(f: Fala, ctx: Contexto) -> str | None:
+    t = f.t
+    if re.match(_RE_LLM_TEXTO, t):
+        texto = _limpar_llm(ctx.llm(_INSTR_REDACAO, f.tudo(), True))
+        if not texto:
+            return "Não consegui escrever isso."
+        if not guarda_jogo(ctx, "escrever na janela da frente"):
+            return "Ok, não escrevi."
+        colar_texto(texto)
+        return "Pronto, escrevi."
+    m = re.match(r"^(?:digit[ae]r?|escrev[ae]r?)\b", t)
+    if m:
+        # "escreve uma função...", "escreve a letra de..." é pedido ao modelo, não ditado
+        if t.startswith("escrev") and re.match(r"^escrev\w* (?:um|uma|uns|umas|o|a|os|as) ", t):
+            return None
+        orig = f.tudo()
+        corpo = re.sub(r"^\W*[A-Za-zÀ-ÿ]+\b[\s:,;-]*", "", orig, count=1)
+        corpo = corpo.lstrip(" :,;-")
+        corpo = re.sub(r"(?<![.!?])\.$", "", corpo.strip())  # ponto final do Whisper
+        if not corpo:
+            return "O que você quer que eu digite?"
+        if not guarda_jogo(ctx, "digitar na janela da frente"):
+            return "Ok, não digitei."
+        colar_texto(corpo)
+        return ""
+    if re.match(r"^(?:apert[ae]r?|pression[ae]r?|dar|da|mand[ae]r?)(?: (?:o|um))* ?enter$", t):
+        if not guarda_jogo(ctx, "apertar Enter na janela da frente"):
+            return "Ok, não apertei."
+        _tecla(VK_RETURN)
+        return ""
+    return None
+
+
+# ======================================================= ÁREA DE TRANSFERÊNCIA
+_KW_COPIADO = (r"(?:o que (?:eu )?copiei|o texto copiado|a area de transferencia|o que (?:esta|tem) copiado|"
+               r"o que (?:esta|tem) na area de transferencia|o texto (?:que )?(?:esta |tem )?(?:na|da) area de transferencia)")
+_TRANSFORMA = {
+    "traduz": ("Traduza o texto. Se ele estiver em português, traduza para {lang}; se estiver "
+               "em outro idioma, traduza para {lang}. Devolva só a tradução."),
+    "corrig": "Corrija ortografia, gramática e pontuação mantendo o idioma e o sentido. Devolva só o texto corrigido.",
+    "reescr": "Reescreva o texto de forma mais clara e natural, mantendo o idioma e o sentido. Devolva só o texto.",
+    "melhor": "Reescreva o texto de forma mais clara e natural, mantendo o idioma e o sentido. Devolva só o texto.",
+}
+_LINGUAS = {"ingles": "inglês", "espanhol": "espanhol", "frances": "francês",
+            "italiano": "italiano", "alemao": "alemão", "portugues": "português do Brasil"}
+
+
+def _area(f: Fala, ctx: Contexto) -> str | None:
+    t = f.t
+    m = re.match(rf"^(le|ler|leia|fala|fale|diz|diga|resum\w*|explic\w*|traduz\w*|corrig\w*|reescrev\w*|melhor\w*)\b.*?\b{_KW_COPIADO}\b(.*)$", t) \
+        or re.match(r"^(resum\w*|traduz\w*|corrig\w*|reescrev\w*|melhor\w*) (?:isso|esse texto|este texto)(.*)$", t)
+    if not m:
+        return None
+    verbo = m.group(1)
+    texto = ler_area()
+    if not texto or not texto.strip():
+        return "A área de transferência está vazia ou não tem texto."
+    texto = texto.strip()
+    if verbo.startswith(("le", "fala", "diz")):
+        limpo = re.sub(r"\s+", " ", texto)
+        return limpo if len(limpo) <= 600 else limpo[:600] + ". O texto continua, li só o começo."
+    if verbo.startswith(("resum", "explic")):
+        instr = ("Resuma ou explique o texto abaixo em até três frases curtas, em português do Brasil."
+                 if verbo.startswith("resum") else
+                 "Explique de forma simples o texto abaixo, em até três frases curtas, em português do Brasil.")
+        return _limpar_llm(ctx.llm(instr, texto[:6000], False)) or "Não consegui resumir."
+    chave = verbo[:6]
+    instr = _TRANSFORMA.get(chave) or _TRANSFORMA.get(verbo[:5]) or _TRANSFORMA["reescr"]
+    lang = "inglês"
+    ml = re.search(r"\b(?:para|pra|pro|em) (?:o )?(ingles|espanhol|frances|italiano|alemao|portugues)\b", t)
+    if ml:
+        lang = _LINGUAS[ml.group(1)]
+    elif chave == "traduz":
+        lang = "inglês"
+    resultado = _limpar_llm(ctx.llm(instr.format(lang=lang), texto[:6000], True))
+    if not resultado:
+        return "Não consegui fazer isso."
+    escrever_area(resultado)
+    return "Pronto, está copiado."
+
+
+# ================================================================ PASTAS
+_ALIAS_PASTAS = {"downloads": "downloads", "download": "downloads", "transferencias": "downloads",
+                 "documentos": "documentos", "documento": "documentos",
+                 "imagens": "imagens", "imagem": "imagens", "fotos": "imagens", "figuras": "imagens",
+                 "area de trabalho": "area de trabalho", "desktop": "area de trabalho",
+                 "musicas": "musicas", "musica": "musicas", "videos": "videos", "video": "videos",
+                 # prints do Windows (Win+PrtSc, Imagens\Screenshots): "abre a pasta de capturas de tela(s)"
+                 "captura de tela": "capturas de tela", "capturas de tela": "capturas de tela", "capturas de telas": "capturas de tela",
+                 "captura de telas": "capturas de tela", "capturas": "capturas de tela", "screenshots": "capturas de tela",
+                 "screenshot": "capturas de tela",
+                 # prints que o próprio Jarvis tira ("tira um print"): Imagens\Jarvis
+                 "prints": "prints do jarvis", "print": "prints do jarvis", "prints do jarvis": "prints do jarvis",
+                 "prints do": "prints do jarvis",   # o "jarvis" no fim da frase é descartado como chamada
+                 "meus prints": "prints do jarvis", "os prints": "prints do jarvis"}
+_NOME_PASTA = {"downloads": "Downloads", "documentos": "Documentos", "imagens": "Imagens",
+               "area de trabalho": "a área de trabalho", "musicas": "Músicas", "videos": "Vídeos",
+               "capturas de tela": "a pasta Capturas de Tela", "prints do jarvis": "a pasta de prints do Jarvis"}
+_ART = r"(?:(?:o|a|os|as|meu|minha|meus|minhas|um|uma) )*"
+
+
+def _pastas_custom() -> dict:
+    try:
+        return {norm(k): v for k, v in json.loads(ARQ_PASTAS.read_text("utf-8")).items()}
+    except Exception:
+        return {}
+
+
+def _pastas(f: Fala, ctx: Contexto) -> str | None:
+    t = f.t
+    m = re.match(rf"^(?:abr[aei]r?|abre|mostr[ae]r?) {_ART}(?:disco|unidade|drive|hd)(?: local)? ([a-z])$", t)
+    if m:
+        letra = m.group(1).upper()
+        if not Path(f"{letra}:\\").exists():
+            return f"Não encontrei o disco {letra}."
+        if not guarda_jogo(ctx, "abrir uma janela"):
+            return "Ok, não abri."
+        _abrir_pasta(f"{letra}:\\")
+        return f"Abrindo o disco {letra}."
+    m = re.match(rf"^(?:abr[aei]r?|abre|mostr[ae]r?) {_ART}(?:pastas? |diretorio )?(?:(?:de|do|da|dos|das) )?(.+)$", t)
+    if not m:
+        return None
+    alvo = m.group(1)
+    tem_palavra_pasta = bool(re.search(r"\b(?:pasta|pastas|diretorio)\b", t))
+    custom = _pastas_custom()
+    if alvo in custom:
+        caminho = Path(os.path.expandvars(custom[alvo]))
+        if not caminho.exists():
+            return f"A pasta {alvo} não existe mais em {caminho}."
+        if not guarda_jogo(ctx, "abrir uma janela"):
+            return "Ok, não abri."
+        _abrir_pasta(caminho)
+        return f"Abrindo a pasta {alvo}."
+    chave = _ALIAS_PASTAS.get(alvo)
+    if chave:
+        if not guarda_jogo(ctx, "abrir uma janela"):
+            return "Ok, não abri."
+        if chave == "prints do jarvis":
+            destino = pasta_conhecida("imagens") / "Jarvis"
+            if not destino.exists():
+                return "Você ainda não tirou nenhum print pelo Jarvis. Diga: tira um print."
+        else:
+            destino = pasta_conhecida(chave)
+            if chave == "capturas de tela" and not destino.exists():
+                return "Não achei a pasta Capturas de Tela. Ela só existe depois do primeiro print com Windows mais PrtSc."
+        _abrir_pasta(destino)
+        return f"Abrindo {_NOME_PASTA[chave]}."
+    # pastas e discos do índice (jarvis_pastas.py): "abre o hd 2", "abre a pasta backups do disco f"
+    achou = jarvis_pastas.abrir_do_indice(alvo, tem_palavra_pasta, ctx)
+    if achou is not None:
+        return achou
+    if tem_palavra_pasta:
+        return (f"Não conheço a pasta {alvo}. Diga: atualiza minhas pastas, ou cadastre em jarvis-pastas.json, "
+                "dentro da pasta .openjarvis.")
+    return None
+
+
+# ================================================================ HORA E DATA
+def _hora_data(f: Fala, ctx: Contexto) -> str | None:
+    t = f.t
+    if re.match(r"^(?:que horas (?:sao|e)(?: agora)?|qual (?:e )?(?:a )?hora(?: agora)?|"
+                r"me (?:diz|diga|fala|fale|informa) (?:as )?horas|tem horas|horas|as horas)$", t):
+        return hora_falada(dt.datetime.now())
+    # só perguntas sobre o presente: "que dia foi a independência?" vai para o modelo
+    if re.match(r"^(?:em )?(?:que|qual) (?:dia|data) (?:da semana )?(?:e |eh )?(?:hoje|amanha|estamos)$|"
+                r"^(?:que|qual) dia (?:da semana )?(?:e|eh)$|^hoje e que dia(?: da semana)?$|"
+                r"^qual (?:e )?(?:a )?data(?: de hoje| de amanha)?$|^qual (?:e )?o dia de hoje$|"
+                r"^(?:em )?que (?:mes|ano) (?:estamos|e agora|e hoje|e este|e esse)$|^que (?:mes|ano) e$", t):
+        hoje = dt.date.today()
+        if "amanha" in t:
+            d = hoje + dt.timedelta(days=1)
+            return f"Amanhã é {data_extenso(d)}."
+        if "semana" in t:
+            return f"Hoje é {DIAS[hoje.weekday()]}."
+        if re.search(r"\bmes\b", t):
+            return f"Estamos em {MESES[hoje.month - 1]}."
+        if re.search(r"\bano\b", t):
+            return f"Estamos em {hoje.year}."
+        return f"Hoje é {data_extenso(hoje)}."
+    return None
+
+
+# ==================================================================== CLIMA
+_WMO = {0: "céu limpo", 1: "predominantemente limpo", 2: "parcialmente nublado", 3: "nublado",
+        45: "neblina", 48: "neblina com geada", 51: "garoa fraca", 53: "garoa", 55: "garoa forte",
+        56: "garoa congelante", 57: "garoa congelante forte", 61: "chuva fraca", 63: "chuva",
+        65: "chuva forte", 66: "chuva congelante", 67: "chuva congelante forte", 71: "neve fraca",
+        73: "neve", 75: "neve forte", 77: "grãos de neve", 80: "pancadas de chuva fracas",
+        81: "pancadas de chuva", 82: "pancadas de chuva fortes", 85: "pancadas de neve",
+        86: "pancadas de neve fortes", 95: "trovoadas", 96: "trovoadas com granizo",
+        99: "trovoadas com granizo forte"}
+_GEO_CACHE: dict = {}
+_CLIMA_NUCLEO = (r"(?:como (?:esta|ta|vai (?:estar|ficar)|sera) (?:o )?(?:tempo|clima)|"
+                 r"(?:qual|que) (?:e )?(?:a |o )?(?:temperatura|previsao(?: do tempo)?|clima|tempo)|previsao do tempo|"
+                 r"que tempo faz|como (?:esta|ta) la fora|"
+                 r"(?:vai|vem|ira) (?:chover|fazer (?:sol|frio|calor)|ter (?:chuva|sol))|"
+                 r"(?:esta|ta) (?:chovendo|frio|calor|quente|fazendo (?:frio|calor))|(?:faz|fara|vai fazer) (?:frio|calor|sol)|"
+                 r"(?:tem|vai ter) (?:previsao de )?chuva|quantos graus(?: (?:esta|ta|faz|fazendo))*)")
+_FILL_DIA = r"(?: (?:de |para |pra )?(?:hoje|amanha|agora|aqui|la fora))*"
+# a frase INTEIRA tem de ser pedido de clima (+ cidade opcional): "temperatura de ebulição" não passa
+_RE_CLIMA = rf"^{_CLIMA_NUCLEO}{_FILL_DIA}(?: (?:em|para|pra|na|no) (?P<cidade>[a-z]+(?: [a-z]+){{0,2}}))?{_FILL_DIA}$"
+
+
+def _temp(x) -> str:
+    n = round(float(x))
+    return f"menos {abs(n)}" if n < 0 else str(n)
+
+
+def geocodificar(cidade: str):
+    chave = norm(cidade)
+    if chave in _GEO_CACHE:
+        return _GEO_CACHE[chave]
+    achado = None
+    for extra in ({"countryCode": "BR"}, {}):
+        st, r = _http("GET", "https://geocoding-api.open-meteo.com/v1/search?" + urllib.parse.urlencode(
+            {"name": cidade, "count": 1, "language": "pt", **extra}))
+        res = (r or {}).get("results") if st == 200 else None
+        if res:
+            achado = (res[0]["name"], res[0]["latitude"], res[0]["longitude"])
+            break
+    achado = achado or COORDENADAS_PADRAO.get(chave)
+    if achado:
+        _GEO_CACHE[chave] = achado
+    return achado
+
+
+def previsao(lat: float, lon: float) -> dict | None:
+    st, r = _http("GET", "https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode({
+        "latitude": lat, "longitude": lon, "timezone": "America/Sao_Paulo", "forecast_days": 2,
+        "current": "temperature_2m,apparent_temperature,weather_code,precipitation",
+        "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code"}))
+    return r if st == 200 else None
+
+
+def _clima(f: Fala, ctx: Contexto) -> str | None:
+    t = f.t
+    mc = re.match(_RE_CLIMA, t)
+    if not mc:
+        return None
+    cidade = (mc.group("cidade") or "").strip()
+    if cidade in ("hoje", "amanha", "agora", "aqui", "la fora"):
+        cidade = ""
+    cidade_pedida = bool(cidade)
+    cidade = cidade or CIDADE_PADRAO
+    mc = cidade_pedida and mc
+    geo = geocodificar(cidade)
+    if not geo and mc:
+        return f"Não encontrei a cidade {cidade}."
+    if not geo:
+        return "Não consegui descobrir a cidade para o clima."
+    nome, lat, lon = geo
+    p = previsao(lat, lon)
+    if not p:
+        return "Não consegui consultar a previsão agora."
+    atual, dia = p["current"], p["daily"]
+
+    def dia_txt(i: int) -> str:
+        return (f"mínima de {_temp(dia['temperature_2m_min'][i])} e máxima de "
+                f"{_temp(dia['temperature_2m_max'][i])} graus, {_WMO.get(dia['weather_code'][i], 'tempo indefinido')}, "
+                f"{round(dia['precipitation_probability_max'][i] or 0)} por cento de chance de chuva")
+
+    chuva = re.search(r"\b(?:chover|chuva|chovendo|garoa)\b", t)
+    if re.search(r"\bamanha\b", t):
+        i, quando = 1, "Amanhã"
+        if chuva:
+            return f"Amanhã em {nome} tem {round(dia['precipitation_probability_max'][1] or 0)} por cento de chance de chuva."
+        return f"Amanhã em {nome}: {dia_txt(1)}."
+    if chuva:
+        agora = " Está chovendo agora." if (atual.get("precipitation") or 0) > 0 else ""
+        return (f"Hoje em {nome} tem {round(dia['precipitation_probability_max'][0] or 0)} por cento "
+                f"de chance de chuva e amanhã {round(dia['precipitation_probability_max'][1] or 0)}.{agora}")
+    if re.search(r"\b(?:temperatura|graus|frio|calor|quente)\b", t):
+        return (f"Agora faz {_temp(atual['temperature_2m'])} graus em {nome}, "
+                f"com sensação de {_temp(atual['apparent_temperature'])}.")
+    return (f"Agora em {nome} faz {_temp(atual['temperature_2m'])} graus, "
+            f"{_WMO.get(atual['weather_code'], 'tempo indefinido')}, sensação de "
+            f"{_temp(atual['apparent_temperature'])}. Hoje, {dia_txt(0)}.")
+
+
+# ============================================================== LEMBRETES
+_LEMBRETES: list = []
+_LEMB_LOCK = threading.RLock()
+_CTX: Contexto | None = None
+_COMP = r"(?:meia hora|\d+ (?:horas?|minutos?|min|segundos?))"
+_RE_DUR = re.compile(rf"(?:\b(?:em|daqui a|daqui|dentro de|por|de) )?{_COMP}(?: e (?:meia|meio|{_COMP}))*")
+_PER = r"(?: (?:da|de|na) (manha|tarde|noite|madrugada))?"
+_RE_ABS = [
+    (re.compile(rf"\bas (\d{{1,2}}) e meia{_PER}\b"), "meia"),
+    (re.compile(rf"\bas (\d{{1,2}}) (\d{{2}}){_PER}\b"), "hm"),
+    (re.compile(rf"\bas (\d{{1,2}})h(\d{{2}})?{_PER}\b"), "hm"),
+    (re.compile(rf"\bas (\d{{1,2}}) horas?(?: e (\d{{1,2}})(?: minutos?)?)?{_PER}\b"), "hm"),
+    (re.compile(rf"\bas (\d{{1,2}}){_PER}\b"), "h"),
+    (re.compile(r"\bas? (meio dia)\b"), "meiodia"),
+    (re.compile(r"\bas? (meia noite)\b"), "meianoite"),
+]
+_UN_S = {"hora": 3600, "horas": 3600, "minuto": 60, "minutos": 60, "min": 60,
+         "segundo": 1, "segundos": 1}
+# "me lembra..." exige o "me": "lembra daquele filme?" é conversa, não lembrete
+_RE_INICIO_LEMB = (r"^(?:me (?:lembr[ae]r?|avis[ae]r?|acord[ae]r?|desperta(?:r)?)|avis[ae]r?(?= (?:em|daqui|dentro de|as) )|"
+                   r"(?:cri[ae]r?|faz|fazer|defin(?:ir|e|a)|coloc[ae]r?|poe|ponha|program[ae]r?|marc[ae]r?|agend[ae]r?|bot[ae]r?)"
+                   r"(?: (?:um|uma))? (?:lembrete|timer|alarme|cronometro|temporizador)|"
+                   r"(?:um )?(?:lembrete|timer|alarme|cronometro|temporizador) (?:de|para|em|as|daqui))\b")
+
+
+def _segundos(expr: str) -> int:
+    expr = re.sub(r"^(?:em|daqui a|daqui|dentro de|por|de) ", "", expr)
+    total = ult = 0
+    for p in re.split(r" e ", expr):
+        p = p.strip()
+        if p == "meia hora":
+            total += 1800
+            ult = 1800
+        elif p in ("meia", "meio"):
+            total += ult // 2
+        else:
+            n, u = p.split()
+            ult = int(n) * _UN_S[u]
+            total += ult
+    return total
+
+
+def _hora_absoluta(t: str, manha: bool = False):
+    """(datetime, (ini, fim) do trecho em t) para 'às 15h30', 'amanhã às 8' etc."""
+    for rgx, tipo in _RE_ABS:
+        m = rgx.search(t)
+        if not m:
+            continue
+        per = None
+        if tipo == "meia":
+            h, mi, per = int(m.group(1)), 30, m.group(2)
+        elif tipo == "hm":
+            h, mi, per = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+        elif tipo == "h":
+            h, mi, per = int(m.group(1)), 0, m.group(2)
+        elif tipo == "meiodia":
+            h, mi = 12, 0
+        else:
+            h, mi = 0, 0
+        if h > 24 or mi > 59:
+            continue
+        agora = dt.datetime.now()
+        dias = 2 if "depois de amanha" in t else 1 if "amanha" in t else None
+        if per in ("tarde", "noite") and h < 12:
+            horas = [h + 12]
+        elif per in ("manha", "madrugada") and h == 12:
+            horas = [0]
+        elif per or h >= 12 or manha or tipo in ("meiodia", "meianoite"):
+            horas = [h % 24]
+        else:
+            horas = [h, h + 12]
+        base = agora.replace(second=0, microsecond=0)
+        candidatos = []
+        for d in ([dias] if dias is not None else [0, 1]):
+            for hh in horas:
+                alvo = (base + dt.timedelta(days=d)).replace(hour=hh % 24, minute=mi)
+                if alvo > agora + dt.timedelta(seconds=5):
+                    candidatos.append(alvo)
+        if candidatos:
+            return min(candidatos), m.span()
+    return None
+
+
+def _salvar_lembretes() -> None:
+    with _LEMB_LOCK:
+        try:
+            ARQ_LEMBRETES.parent.mkdir(parents=True, exist_ok=True)
+            tmp = ARQ_LEMBRETES.with_suffix(".tmp")
+            tmp.write_text(json.dumps(_LEMBRETES, ensure_ascii=False, indent=1), "utf-8")
+            os.replace(tmp, ARQ_LEMBRETES)
+        except OSError as exc:
+            log(f"Não consegui salvar os lembretes: {exc}")
+
+
+def _disparar(item: dict) -> None:
+    ctx = _CTX
+    if ctx is None:
+        return
+    texto = (f"Seu timer de {dur_falada(item['dur'])} acabou." if item["tipo"] == "timer"
+             else f"Lembrete: {item['texto']}")
+    try:
+        for _ in range(3):
+            ctx.bip(988, 0.15)
+            time.sleep(0.1)
+        ctx.notificar("Jarvis", texto)
+        ctx.falar(texto)
+    except Exception:
+        log("Falha ao disparar lembrete:\n" + traceback.format_exc())
+
+
+def _vigia() -> None:
+    while True:
+        time.sleep(1)
+        with _LEMB_LOCK:
+            vencidos = [x for x in _LEMBRETES if x["quando"] <= time.time()]
+            if vencidos:
+                _LEMBRETES[:] = [x for x in _LEMBRETES if x not in vencidos]
+                _salvar_lembretes()
+        for x in vencidos:
+            _disparar(x)
+
+
+def iniciar(ctx: Contexto, vigia: bool = True) -> None:
+    """Guarda o contexto, recarrega os lembretes salvos e liga o relógio deles."""
+    global _CTX
+    _CTX = ctx
+    try:
+        salvos = json.loads(ARQ_LEMBRETES.read_text("utf-8"))
+    except Exception:
+        salvos = []
+    limite = time.time() - 12 * 3600  # o que venceu há mais de 12 h se perde
+    with _LEMB_LOCK:
+        _LEMBRETES[:] = [x for x in salvos if isinstance(x, dict) and x.get("quando", 0) > limite]
+        _salvar_lembretes()
+    if vigia:
+        threading.Thread(target=_vigia, name="lembretes", daemon=True).start()
+
+
+def _lembretes(f: Fala, ctx: Contexto) -> str | None:
+    t = f.t
+    if re.match(r"^(?:quais (?:sao )?(?:os )?meus|(?:os )?meus|tenho (?:algum )?|existe (?:algum )?|lista(?:r)? (?:os )?(?:meus )?)"
+                r" ?(?:lembretes?|timers?|alarmes?)\b", t):
+        with _LEMB_LOCK:
+            itens = sorted(_LEMBRETES, key=lambda x: x["quando"])
+        if not itens:
+            return "Você não tem lembretes."
+        partes = [(f"timer de {dur_falada(x['dur'])}, {_quando_dito(x['quando'])}" if x["tipo"] == "timer"
+                   else f"{x['texto']}, {_quando_dito(x['quando'])}") for x in itens]
+        return (f"Você tem {len(itens)} lembrete" + ("" if len(itens) == 1 else "s") + ". "
+                + ". ".join(p[0].upper() + p[1:] for p in partes) + ".")
+    if re.match(r"^(?:cancel[ae]r?|apag[ae]r?|delet[ae]r?|remov[ae]r?|limp[ae]r?|exclu[ia]r?|par[ae]r?)"
+                r"(?: (?:todos|todas|os|as|o|a|meus|minhas|meu))* ?(?:lembretes?|timers?|alarmes?|cronometros?)$", t):
+        with _LEMB_LOCK:
+            n = len(_LEMBRETES)
+            _LEMBRETES.clear()
+            _salvar_lembretes()
+        return "Cancelei os lembretes." if n else "Você não tinha lembretes."
+
+    mi = re.match(_RE_INICIO_LEMB, t)
+    if not mi:
+        return None
+    eh_timer = bool(re.search(r"\b(?:timer|cronometro|temporizador)\b", t))
+    cortes: list = [(0, mi.end())]
+
+    quando = None
+    dur = 0
+    md = _RE_DUR.search(t)
+    absoluto = _hora_absoluta(t, bool(re.search(r"\b(?:acord\w*|desperta\w*|alarme)\b", t)))
+    if absoluto and (not md or absoluto[1][0] <= md.start()):
+        alvo, (a, b) = absoluto
+        quando, dur = alvo.timestamp(), 0
+        cortes.append((a, b))
+    elif md:
+        dur = _segundos(md.group(0))
+        if dur <= 0:
+            return "Não entendi o tempo do lembrete."
+        quando = time.time() + dur
+        cortes.append((md.start(), md.end()))
+    if quando is None:
+        return ("Em quanto tempo ou a que horas? Por exemplo: me lembra em 10 minutos de "
+                "tomar água, ou me lembra às 15 e 30 de ligar para o cliente.")
+    for dia in re.finditer(r"\b(?:depois de amanha|amanha|hoje)\b", t):
+        cortes.append(dia.span())
+
+    texto = f.original_sem(cortes)
+    texto = re.sub(r"[, ]*\b(?:por favor|pra mim|para mim)\b", "", texto, flags=re.I)
+    texto = re.sub(r"^\W*(?:de|do|da|para|pra|que|sobre|disso|:)(?:\s+|$)", "", texto.strip(" ,.;:!?"), flags=re.I).strip(" ,.;:!?")
+    if not texto and re.match(r"^me acord|^me desperta", t):
+        texto = "Hora de acordar"
+    elif not texto and re.search(r"\balarme\b", t):
+        texto = "Hora do alarme"
+    if eh_timer:
+        tipo, texto = "timer", ""
+    else:
+        tipo = "lembrete"
+        if not texto:
+            ctx.falar("Do que devo te lembrar?")
+            texto = (ctx.ouvir() or "").strip(" ,.;:!?")
+            if not texto:
+                return "Não entendi, deixei o lembrete de lado."
+    item = {"id": int(time.time() * 1000), "quando": quando, "texto": texto, "tipo": tipo,
+            "dur": dur or max(1, round(quando - time.time()))}
+    with _LEMB_LOCK:
+        _LEMBRETES.append(item)
+        _salvar_lembretes()
+    if tipo == "timer":
+        return f"Timer de {dur_falada(item['dur'])} iniciado."
+    return f"Ok, vou te lembrar de {texto} {_quando_dito(quando)}."
+
+
+# ============================================================= PESQUISA AO VIVO
+_INSTR_PESQUISA = ("Responda à pergunta usando SOMENTE os resultados da pesquisa abaixo. "
+                   "Resuma em até três frases curtas, em português do Brasil, sem markdown, "
+                   "sem listas e sem ler endereços de sites. Se os resultados não responderem, "
+                   "diga que não encontrou.")
+# só o que claramente precisa de dado atual; "o preço está alto" ou "o último que falei" não
+_RE_INFO_ATUAL = [
+    r"\b(?:noticias?|cotacao|placar|quem ganhou)\b",
+    r"\b(?:dolar|euro|bitcoin|ethereum)\b.*\b(?:quanto|qual|valor|vale|hoje|agora|custa|esta)\b|"
+    r"\b(?:quanto|qual|valor|vale|hoje|agora|custa|esta)\b.*\b(?:dolar|euro|bitcoin|ethereum)\b",
+    r"\bresultado d[oae]s? (?:jogo|partida|campeonato|rodada|loteria|mega sena|quina|lotofacil|corrida)",
+    r"\bqual (?:e )?o preco\b|\bquanto (?:custa|esta custando|ta custando)\b",
+    r"\b(?:o que|oque) (?:aconteceu|esta acontecendo)\b",
+]
+
+
+def pesquisar_web(consulta: str, noticias: bool = False, n: int = 5) -> list:
+    from ddgs import DDGS  # type: ignore[import-not-found]  # vem do uv --with ddgs
+
+    ddg = DDGS()
+    ultimo: Exception | None = None
+    # log 1/11: "No results found" com a região br-pt (consulta em inglês, ou sem notícia no dia) -> "Não consegui pesquisar".
+    # Plano B: o mundo todo; plano C: o outro tipo (texto <-> notícias).
+    for regiao, novas in (("br-pt", noticias), ("wt-wt", noticias), ("br-pt", not noticias)):
+        try:
+            r = list(ddg.news(consulta, region=regiao, max_results=n) if novas
+                     else ddg.text(consulta, region=regiao, max_results=n))
+            if r:
+                return r
+        except Exception as exc:  # noqa: BLE001
+            ultimo = exc
+    if ultimo is not None:
+        raise ultimo
+    return []
+
+
+def _formatar_resultados(res: list) -> str:
+    linhas = []
+    for i, r in enumerate(res, 1):
+        corpo = re.sub(r"\s+", " ", (r.get("body") or ""))[:350]
+        data = f" ({r['date'][:10]})" if r.get("date") else ""
+        linhas.append(f"{i}. {r.get('title', '')}{data}: {corpo}")
+    return "\n".join(linhas)
+
+
+_RE_PERGUNTA_INICIAL = re.compile(
+    r"(?i)^(?:o que (?:é|e|significa)|quem (?:é|e|foi|canta|cantou)|qual (?:é|e|foi)|quanto (?:é|e|custa)|como (?:funciona|faz)|"
+    r"(?:me )?(?:fala|diz|conta|explica) (?:sobre|o que é)|pesquis[ae]r?(?: sobre)?)\s+(?:(?:a|o|as|os|um|uma)\s+)?"
+    r"(?:(?:música|musica|banda|cantor|filme|série|serie)\s+)?")
+_RE_SEM_RESPOSTA = re.compile(r"(?i)\bn[ãa]o (?:encontrei|consegui|achei|h[áa]|foi encontrad)")
+
+
+def variantes_de_consulta(consulta: str) -> list:
+    """A pergunta como veio; depois sem o começo de pergunta ("o que é o APP DOLLAR" -> "APP DOLLAR"); depois entre aspas."""
+    base = re.sub(r"\s+", " ", consulta).strip()
+    seco = _RE_PERGUNTA_INICIAL.sub("", base).strip(" ?!.")
+    saida = [base]
+    if seco and seco.lower() != base.lower():
+        saida.append(seco)
+    if seco and len(seco.split()) <= 6:
+        saida.append(f'"{seco}"')
+    return saida
+
+
+def _ip_publico(host: str) -> bool:
+    import ipaddress
+    import socket
+
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    return bool(infos) and all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
+
+
+def texto_da_pagina(url: str, limite: int = 1500) -> str:
+    """Texto simples do começo de uma página pública (sem rede local, sem arquivos, 5 s, 300 KB). "" se falhar."""
+    import html
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    def publico(u: str) -> bool:
+        p_ = urllib.parse.urlparse(u)
+        return p_.scheme in ("http", "https") and bool(p_.hostname) and _ip_publico(p_.hostname)
+
+    class _RedirecionaSoParaPublico(urllib.request.HTTPRedirectHandler):
+        """Cada redirecionamento passa pela mesma checagem: uma página pública não manda o Jarvis para a rede local."""
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not publico(urllib.parse.urljoin(req.full_url, newurl)):
+                raise urllib.error.URLError("redirecionamento para endereço não público")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    try:
+        if not publico(url):
+            return ""
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Jarvis)", "Accept": "text/html"})
+        abridor = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RedirecionaSoParaPublico())
+        with abridor.open(req, timeout=5) as r:  # noqa: S310 (http/https público, conferido acima)
+            if "html" not in (r.headers.get("Content-Type") or "").lower():
+                return ""
+            bruto = r.read(300_000).decode(r.headers.get_content_charset() or "utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return ""
+    bruto = re.sub(r"(?is)<(script|style|noscript|svg|nav|footer|header)\b.*?</\1>", " ", bruto)
+    texto = html.unescape(re.sub(r"(?s)<[^>]+>", " ", bruto))
+    texto = re.sub(r"\s+", " ", texto).strip()
+    return texto[:limite]
+
+
+def _resumo_com_paginas(res: list, noticias: bool) -> str:
+    """Trechos da busca; se vierem curtos (<700 caracteres), lê também o começo das 2 primeiras páginas."""
+    corpo = _formatar_resultados(res)
+    if noticias or len(corpo) >= 700:
+        return corpo
+    extra = []
+    for r in res[:2]:
+        pagina = texto_da_pagina(r.get("href") or r.get("url") or "")
+        if len(pagina) > 200:
+            extra.append(f"Página '{r.get('title', '')}': {pagina}")
+    return corpo + ("\n\n" + "\n".join(extra) if extra else "")
+
+
+def responder_pesquisa(ctx: Contexto, pergunta: str, consulta: str, noticias: bool) -> str:
+    """Tenta a pergunta, depois variantes dela, até uma dar resposta de verdade (máx. 3 buscas)."""
+    ultima = ""
+    for i, variante in enumerate(variantes_de_consulta(consulta)):
+        try:
+            res = pesquisar_web(variante, noticias)
+        except ImportError:
+            return "A pesquisa na internet precisa do pacote ddgs, que ainda não está instalado."
+        except Exception as exc:
+            log(f"Pesquisa falhou: {exc}")
+            ultima = "Não consegui pesquisar agora."
+            continue
+        if not res:
+            ultima = "Não encontrei nada sobre isso."
+            continue
+        resposta = _limpar_llm(ctx.llm(_INSTR_PESQUISA,
+                                       f"Pergunta: {pergunta}\n\nResultados:\n{_resumo_com_paginas(res, noticias)}", False))
+        if resposta and not _RE_SEM_RESPOSTA.search(resposta):
+            return resposta
+        ultima = resposta or "Não consegui resumir os resultados."
+        log(f"Pesquisa {i + 1}: resposta fraca ({variante!r}); tentando outra forma.")
+    return ultima or "Não encontrei nada sobre isso."
+
+
+def _pesquisa(f: Fala, ctx: Contexto) -> str | None:
+    t = f.t
+    m = re.match(r"^(pesquis[ae]r?|procur[ae]r?|busc[ae]r?)(?: (?:por|sobre))? (.+)$", t)
+    if not m or re.search(r"\bno (?:google|youtube)$", t):
+        return None  # "pesquisa X no Google/YouTube" continua abrindo o navegador
+    if not m.group(1).startswith("pesq") and not re.search(r"\b(?:na|pela) (?:internet|web)$", t):
+        return None  # "procura meu celular" não é pesquisa na web
+    consulta = re.sub(r"(?i)\s+(?:na|pela) (?:internet|web)$", "", f.original(m.start(2), m.end(2))).strip(" .,!?")
+    # "pesquisa quanto está o dólar e me fala": o "e me fala" é para mim, não faz parte da busca
+    consulta = re.sub(r"(?i)[,\s]+e\s+(?:me\s+)?(?:fala|diz|conta|responde|avisa|explica|mostra)(?:\s+(?:o\s+)?(?:resultado|valor))?$",
+                      "", consulta).strip(" .,!?")
+    noticias = bool(re.search(r"\bnoticias?\b", m.group(2)))
+    return responder_pesquisa(ctx, consulta, consulta, noticias)
+
+
+def _pesquisa_automatica(f: Fala, ctx: Contexto) -> str | None:
+    t = f.t
+    if len(t.split()) < 3:
+        return None
+    if any(re.search(p, t) for p in _RE_INFO_ATUAL):
+        pergunta = f.tudo().strip(" .,!?") or t
+        return responder_pesquisa(ctx, pergunta, pergunta, bool(re.search(r"\bnoticias?\b", t)))
+    return None
+
+
+# ===================================================== VOZ DO JARVIS (Kokoro)
+_ART_VOZ = r"(?: (?:a|o|sua|minha|de|do|da|para|pra|pro|com|na|no|ao))*"
+_NOME_VOZ = r"(?P<n>dora|alex|santa|feminina|masculina|grave)"
+# exige a palavra "voz" (ou um verbo claro de troca + nome): "fala com a Dora" não troca nada
+_RE_TROCA_VOZ = (rf"^(?:mud[ae]r?|troc[ae]r?|alter[ae]r?|coloc[ae]r?|bot[ae]r?|us[ae]r?|fal[ae]r?|quero){_ART_VOZ} voz"
+                 rf"{_ART_VOZ}(?: {_NOME_VOZ})?$|^(?:mud[ae]r?|troc[ae]r?|alter[ae]r?|us[ae]r?){_ART_VOZ} (?P<n2>dora|alex|santa)$|"
+                 rf"^voz{_ART_VOZ} (?P<n3>dora|alex|santa|feminina|masculina|grave)$")
+_VOZ_MAIS_RAPIDO = r"^fal[ae]r?(?: (?:um pouco|bem|muito|bastante))* (?:mais )?(?:rapido|depressa)$"
+_VOZ_MAIS_LENTO = r"^fal[ae]r?(?: (?:um pouco|bem|muito|bastante))* (?:mais )?(?:devagar|lento|lentamente|pausado)$"
+
+
+def _kokoro_disponivel() -> bool:
+    try:
+        from vozes import voz_kokoro
+
+        return voz_kokoro.disponivel()
+    except Exception:
+        return False
+
+
+def _voz(f: Fala, ctx: Contexto) -> str | None:
+    """"Mudar voz para Dora/Alex/Santa", "falar mais rápido/devagar". Responde já com a voz nova."""
+    t = f.t
+    m = re.match(_RE_TROCA_VOZ, t)
+    nome = ((m.group("n") or m.group("n2") or m.group("n3")) if m else None) or ""
+    nome = {"feminina": "dora", "masculina": "alex", "grave": "santa"}.get(nome, nome)
+    rapido, lento = re.match(_VOZ_MAIS_RAPIDO, t), re.match(_VOZ_MAIS_LENTO, t)
+    normal = re.match(r"^(?:(?:fal[ae]r?|voz) (?:na )?velocidade normal|velocidade normal)$", t)
+    pergunta = re.match(r"^(?:qual|que) voz (?:voce )?(?:esta|ta) (?:usando|falando)$|^qual (?:e )?(?:a )?(?:sua )?voz$", t)
+    sem_nome = re.match(r"^(?:mud[ae]r?|troc[ae]r?)(?: (?:a|de|minha|sua))* voz$", t)
+    if not (m or rapido or lento or normal or pergunta or sem_nome):
+        return None
+    try:
+        from vozes import config_voz
+    except ImportError:
+        return "Os recursos de voz não estão instalados."
+    if sem_nome or (m and not nome):
+        return "Qual voz você quer? Dora, Alex ou Santa."
+    aviso = "" if _kokoro_disponivel() else " Mas o Kokoro novo não está carregado, então a voz continua a de antes."
+    if pergunta:
+        cfg = config_voz.carregar()
+        return f"Estou usando a voz {config_voz.nome_da_voz(cfg['voz'])}, na velocidade {str(cfg['velocidade']).replace('.', ' vírgula ')}."
+    if m:
+        cfg = config_voz.trocar_voz(nome) or config_voz.carregar()
+        return f"Pronto, agora estou falando com a voz {config_voz.nome_da_voz(cfg['voz'])}.{aviso}"
+    if normal:
+        config_voz.ajustar_velocidade(valor=1.0)
+        return "Voltei para a velocidade normal." + aviso
+    passo = config_voz.VEL_PASSO * (2 if re.search(r"\b(?:bem|muito|bastante)\b", t) else 1)
+    cfg, mudou = config_voz.ajustar_velocidade(delta=passo if rapido else -passo)
+    if not mudou:
+        return "Já estou na velocidade máxima." if rapido else "Já estou na velocidade mínima."
+    texto = str(cfg["velocidade"]).replace(".", " vírgula ")
+    return (f"Agora falo mais rápido, velocidade {texto}." if rapido
+            else f"Agora falo mais devagar, velocidade {texto}.") + aviso
+
+
+# ================================================================ DESPACHO
+HANDLERS = [_lembretes, _voz, _pc, _spotify, _ditar, _area, _pastas, _hora_data, _clima,
+            _pesquisa, _pesquisa_automatica]
+
+# extras de otimização do PC entram antes da pesquisa automática (que é a mais "gulosa")
+import jarvis_otimizar  # noqa: E402  (precisa de jarvis_comandos já carregado)
+
+HANDLERS[HANDLERS.index(_pesquisa):HANDLERS.index(_pesquisa)] = jarvis_otimizar.HANDLERS
+
+# extras (abas, Atualizador, Steam, texto selecionado, modo do agente, comandos.json) passam na frente dos de otimização
+import jarvis_extras  # noqa: E402
+import jarvis_pastas  # noqa: E402
+
+_i_otim = HANDLERS.index(jarvis_otimizar.HANDLERS[0])
+HANDLERS[_i_otim:_i_otim] = jarvis_extras.HANDLERS + jarvis_pastas.HANDLERS
+
+
+def tratar(f: Fala, ctx: Contexto) -> str | None:
+    """Roda os comandos na ordem; o primeiro que reconhecer a frase responde."""
+    if not f.t:
+        return "Pois não?" if norm(f.bruto) == "jarvis" else None
+    for h in HANDLERS:
+        try:
+            r = h(f, ctx)
+        except OSError as exc:
+            log(f"{h.__name__}: erro de rede/sistema: {exc}")
+            return "Não consegui concluir isso: problema de rede ou de arquivo."
+        except Exception:
+            log(f"{h.__name__}: erro inesperado:\n{traceback.format_exc()}")
+            return "Tive um problema para fazer isso."
+        if r is not None:
+            return r
+    return None
