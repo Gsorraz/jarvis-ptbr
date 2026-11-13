@@ -25,6 +25,21 @@ VOZES = {
     "alex": ("pm_alex", "do Alex", "masculina"),
     "santa": ("pm_santa", "do Santa", "masculina grave"),
 }
+# Vozes MISTURADAS (09/11): o Kokoro só tem 3 vozes em português; as outras 51 do arquivo são de outros idiomas (falariam com sotaque
+# estrangeiro). Misturar os vetores de estilo das três cria timbres novos SEM gastar VRAM nem tempo (é uma média de números).
+# id da voz -> {voz base: peso}. Escolhidas sem ouvir: se alguma soar estranha, mude os pesos aqui ou apague a linha.
+MISTURAS: dict[str, dict[str, float]] = {
+    "mix_luna": {"pf_dora": 0.75, "pm_alex": 0.25},     # feminina, um pouco mais firme
+    "mix_aurora": {"pf_dora": 0.8, "pm_santa": 0.2},    # feminina, mais madura
+    "mix_bruno": {"pm_alex": 0.6, "pm_santa": 0.4},     # masculina, intermediária entre o Alex e o Santa
+    "mix_theo": {"pm_alex": 0.7, "pf_dora": 0.3},       # masculina, mais suave
+}
+VOZES.update({
+    "luna": ("mix_luna", "da Luna", "feminina, mistura"),
+    "aurora": ("mix_aurora", "da Aurora", "feminina madura, mistura"),
+    "bruno": ("mix_bruno", "do Bruno", "masculina, mistura"),
+    "theo": ("mix_theo", "do Theo", "masculina suave, mistura"),
+})
 _POR_ID = {v[0]: (k, v[1], v[2]) for k, v in VOZES.items()}
 
 _cache: dict = {"mtime": None, "dados": None}
@@ -106,7 +121,8 @@ def trocar_voz(nome: str) -> dict | None:
     voz = achar_voz(nome)
     if voz is None:
         return None
-    return salvar({"voz": voz})
+    extra = {"voz_chatterbox": ""} if carregar().get("voz_chatterbox") else {}   # Dora/Alex/Santa valem sobre uma voz extra do Chatterbox
+    return salvar({"voz": voz, **extra})
 
 
 def nome_da_voz(voz: str | None = None) -> str:

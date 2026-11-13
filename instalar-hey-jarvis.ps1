@@ -57,7 +57,7 @@ try {
     $uv = (Get-Command uv -ErrorAction SilentlyContinue).Source
     if (-not $uv) { Falha 'uv não encontrado no PATH.' }
 
-    $arquivosPy = @('jarvis_escuta.py', 'jarvis_comandos.py', 'jarvis_otimizar.py', 'jarvis_hud.py', 'jarvis_stt.py', 'jarvis_ia.py', 'jarvis_agente.py', 'jarvis_extras.py', 'jarvis_pastas.py', 'jarvis_chamada.py')
+    $arquivosPy = @('jarvis_escuta.py', 'jarvis_comandos.py', 'jarvis_otimizar.py', 'jarvis_hud.py', 'jarvis_stt.py', 'jarvis_ia.py', 'jarvis_agente.py', 'jarvis_extras.py', 'jarvis_pastas.py', 'jarvis_chamada.py', 'jarvis_base.py', 'jarvis_painel.py', 'jarvis_remoto.py', 'jarvis_diag.py', 'jarvis_zap.py')
     foreach ($a in $arquivosPy) {
         if (-not (Test-Path (Join-Path $PSScriptRoot $a))) { Falha "$a não está ao lado deste script ($PSScriptRoot)." }
     }
@@ -94,7 +94,31 @@ set "SRC=%LOCALAPPDATA%\OpenJarvis\src"
 set PYTHONUTF8=1
 set "UV=$uv"
 if not exist "%UV%" set "UV=uv"
-"%UV%" run --project "%SRC%" --with "openwakeword==0.6.0" --with pystray --with pillow --with ddgs --with kokoro-onnx --with nanobot-ai python "%~dp0jarvis_escuta.py" %*
+set "LOG=%LOCALAPPDATA%\OpenJarvis\inicializacao.log"
+rem Registro de cada partida: se o atalho do Windows chegou ate aqui, a linha aparece (e quanto o uv levou).
+echo %date% %time% jarvis-escuta.cmd iniciou >> "%LOG%"
+rem No logon a rede pode nao ter subido: o "uv run" normal consulta a internet, espera ~60 s e FALHA (o Jarvis nao abre).
+rem --offline resolve pelo cache em 0,3 s. --no-sync: nunca refaz/esvazia o ambiente do OpenJarvis no meio da inicializacao.
+set "OFFLINE=--offline"
+"%UV%" run --offline --no-sync --project "%SRC%" --with "openwakeword==0.6.0" --with pystray --with pillow --with ddgs --with kokoro-onnx --with nanobot-ai python -c "pass" >nul 2>&1
+rem Nao use "if errorlevel 1" aqui: ele ignora codigos negativos (como o de uma falha fatal).
+if not "%errorlevel%"=="0" set "OFFLINE="
+echo %date% %time% uv: [%OFFLINE%] (vazio = cache incompleto, usando a rede) >> "%LOG%"
+set "TENTATIVAS=0"
+:partida
+"%UV%" run %OFFLINE% --no-sync --project "%SRC%" --with "openwakeword==0.6.0" --with pystray --with pillow --with ddgs --with kokoro-onnx --with nanobot-ai python "%~dp0jarvis_escuta.py" %*
+set "SAIDA=%errorlevel%"
+echo %date% %time% jarvis_escuta.py terminou (codigo %SAIDA%) >> "%LOG%"
+rem 13/11: o Whisper (ctranslate2/CUDA) abortou com 0xC0000409 as 09:06 e o Jarvis ficou fora do ar ate eu reabrir (3 h 45 min).
+rem Falha fatal do Windows (codigo negativo 0xC0000xxx) = reabre sozinho, no maximo 3 vezes (nao entra em laco se quebrar na partida).
+rem Sair pelo icone (codigo 0), encerrar pelo Windows ou matar o processo (codigos -1 / positivos) NAO reabrem.
+if %SAIDA% GEQ -1073000000 goto fim
+if %TENTATIVAS% GEQ 3 goto fim
+set /a TENTATIVAS+=1
+echo %date% %time% reabrindo apos falha fatal: tentativa %TENTATIVAS% de 3 >> "%LOG%"
+ping -n 6 127.0.0.1 >nul
+goto partida
+:fim
 "@
     Set-Content -Path (Join-Path $bin 'jarvis-escuta.cmd') -Value $cmd -Encoding ASCII
 

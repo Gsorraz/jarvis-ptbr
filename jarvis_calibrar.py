@@ -35,7 +35,7 @@ TAXA = ch.TAXA
 BLOCO = ch.BLOCO
 ARQ_CALIBRANDO = Path.home() / ".openjarvis" / "jarvis-calibrando.flag"
 FRASES = ["Jarvis", "Jarvis", "Jarvis", "Jarvis", "Jarvis, abre o Chrome", "Jarvis, que horas são?", "Hey Jarvis", "Jarvis, pausa a música"]
-NIVEIS = {"normal": (0.40, 1.0), "alta": (0.33, 2.0), "maxima": (0.27, 3.0)}   # a mesma tabela do jarvis_escuta (copiada: não importo o Jarvis inteiro à toa)
+NIVEIS = {"normal": (0.40, 1.0), "alta": (0.33, 2.0), "maxima": (0.22, 3.0)}   # a mesma tabela do jarvis_escuta (copiada: não importo o Jarvis inteiro à toa)
 ORDEM = ["normal", "alta", "maxima"]
 
 

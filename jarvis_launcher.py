@@ -15,6 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+APP_VERSAO = "1.0.0"   # maior.menor.correção; aumente a cada .exe novo (gerar_exe_launcher.ps1 recusa número repetido)
 MUTEX_JARVIS = "Global\\JarvisEscutaOpenJarvis"  # o mesmo que o jarvis_escuta.py cria ao abrir
 SYNCHRONIZE = 0x00100000
 CREATE_NO_WINDOW = 0x08000000
@@ -45,8 +46,9 @@ def ja_aberto(nome_mutex: str = MUTEX_JARVIS) -> bool:
     return False
 
 
-def aviso(texto: str, titulo: str = "Jarvis", segundos: int = 8) -> None:
-    """Caixa de aviso que some sozinha (MessageBoxTimeoutW); se não existir, usa a comum."""
+def aviso(texto: str, titulo: str = "", segundos: int = 8) -> None:
+    """Caixa de aviso que some sozinha (MessageBoxTimeoutW); se não existir, usa a comum. O título leva a versão do .exe."""
+    titulo = titulo or f"Jarvis v{APP_VERSAO}"
     u32 = ctypes.WinDLL("user32")
     try:
         u32.MessageBoxTimeoutW(None, texto, titulo, 0x40, 0, segundos * 1000)  # 0x40 = ícone de informação

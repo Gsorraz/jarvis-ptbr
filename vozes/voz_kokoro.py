@@ -20,10 +20,11 @@ import sys
 import threading
 
 try:
-    from . import config_voz
+    from . import config_voz, pronuncia
 except ImportError:  # rodando direto: python voz_kokoro.py
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import config_voz
+    import pronuncia
 
 PASTA = os.path.dirname(os.path.abspath(__file__))
 NOME_MODELO = "kokoro-v1.0.onnx"
@@ -70,14 +71,34 @@ def aquecer():
     gerar("ok")
 
 
+_estilos: dict = {}   # voz misturada -> vetor de estilo já calculado
+
+
+def estilo_da_voz(kokoro, voz):
+    """O que passar ao Kokoro: o nome da voz, ou (voz misturada de config_voz.MISTURAS) a média ponderada dos vetores de estilo das vozes base."""
+    pesos = config_voz.MISTURAS.get(voz)
+    if not pesos:
+        return voz
+    chave = (voz, tuple(sorted(pesos.items())))
+    if chave not in _estilos:
+        total = sum(pesos.values()) or 1.0
+        estilo = None
+        for base, peso in pesos.items():
+            parte = kokoro.get_voice_style(base) * (peso / total)
+            estilo = parte if estilo is None else estilo + parte
+        _estilos[chave] = estilo
+    return _estilos[chave]
+
+
 def gerar(texto, voz=None, velocidade=None):
     """Retorna (amostras numpy float32, sample_rate). voz/velocidade vazias = config_voz.json."""
     cfg = config_voz.carregar()
     voz = voz or cfg["voz"]
     velocidade = velocidade if velocidade is not None else cfg["velocidade"]
     kokoro = carregar()
+    texto = pronuncia.aplicar(texto)   # "Spotify" -> "Spotifai": só o que vai à síntese, não o texto mostrado
     with _trava:  # o onnxruntime não gosta de duas sínteses ao mesmo tempo (lembrete + resposta)
-        return kokoro.create(texto, voice=voz, speed=velocidade, lang="pt-br")
+        return kokoro.create(texto, voice=estilo_da_voz(kokoro, voz), speed=velocidade, lang="pt-br")
 
 
 def falar(texto, voz=None, velocidade=None):

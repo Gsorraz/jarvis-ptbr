@@ -38,6 +38,7 @@ import jarvis_ia
 
 LIGADO_AO_INICIAR = os.environ.get("JARVIS_AGENTE", "1") != "0"
 PRAZO = float(os.environ.get("JARVIS_PRAZO_AGENTE", "25"))   # s por pedido (sem contar o tempo das ações e confirmações)
+CICLO_JOGO = 60.0       # s entre conferências de "o modelo voltou à placa?" enquanto há jogo aberto
 CICLO_QUENTE = 240.0                                           # s entre os avisos ao Ollama para manter o modelo carregado
 PRAZO_PARTIDA = 120.0                                          # s para o nanobot carregar na partida
 PASTA = Path.home() / ".nanobot"
@@ -45,6 +46,10 @@ CONFIG = PASTA / "config.json"
 WORKSPACE = PASTA / "workspace"
 SESSAO = "voz"
 
+# 3/11: o qwen3:8b foi testado (6/6 chamadas de ferramenta certas, 2,7 s contra 2,9 s) mas na prática o log mostrou o agente estourando o prazo:
+# a conversa do OpenJarvis usa o qwen3.5:9b (config.toml) e o agente usava OUTRO modelo; os dois juntos + Whisper + Kokoro não cabem nos 12 GB
+# da placa e o Ollama recarregava o modelo a cada troca. Os dois precisam ser o MESMO modelo. Para usar o qwen3:8b nos dois, troque também o
+# default_model em ~/.openjarvis/config.toml e depois JARVIS_AGENTE_MODELO=qwen3:8b.
 MODELO_LOCAL = os.environ.get("JARVIS_AGENTE_MODELO", "qwen3.5:9b")
 # raciocínio do modelo: "none" (rápido, ~0,5 s, mas o 9b responde "abrindo..." sem chamar a ferramenta), "low", "medium",
 # "high", ou "padrao" (não manda nada; o qwen3.5 raciocina por conta própria)
@@ -63,6 +68,7 @@ SKILLS_DESLIGADAS = ["clawhub", "cron", "github", "image-generation", "memory", 
 
 # nuvem (reserva): só entra na config se a variável de ambiente existir; a chave NUNCA é gravada em arquivo
 NUVENS = (
+    ("GEMINI_API_KEY", "gemini", "gemini-3-flash-preview"),   # testado: chama ferramentas em ~1,3 s (o 2.5-flash já não é liberado para contas novas)
     ("ANTHROPIC_API_KEY", "anthropic", "claude-haiku-5-5"),
     ("OPENROUTER_API_KEY", "openrouter", "anthropic/claude-haiku-4.5"),
 )
@@ -190,6 +196,15 @@ _RE_ALVO_PROGRAMA = re.compile(r"^(?:abre|fecha|minimiza|maximiza|restaura) (?:o
 _PALAVRAS_VAZIAS = {"o", "a", "os", "as", "de", "do", "da", "e", "para", "pra", "meu", "minha", "esse", "essa", "um", "uma"}
 
 
+_HISTORICO_QUEBRADO = re.compile(r"function call turn comes immediately|INVALID_ARGUMENT|tool_call_id|tool_calls? .*must be followed", re.I)
+
+
+def _resumo_log(texto, limite: int = 160) -> str:
+    """Texto de resposta para o log: o começo e o tamanho. Respostas longas costumam ser texto seu (seleção, conversa) e não precisam ficar no arquivo."""
+    limpo = " ".join(str(texto or "").split())
+    return limpo if len(limpo) <= limite else f"{limpo[:limite]}... ({len(limpo)} caracteres)"
+
+
 def alvo_nao_citado(cmd: str, fala: str) -> bool:
     """O comando do modelo mexe num programa que o Gian NÃO disse? (o Whisper ouviu "code" e o modelo escolheu "chrome")
     Só confere o alvo de abre/fecha/minimiza/maximiza/restaura; "tudo" e frases sem fala não entram."""
@@ -233,6 +248,7 @@ def executar_comando(comando: str, ctx: "cmds.Contexto", tentar: Callable[[str],
         avisar(f"Agente: {cmd!r} não bate com o que o Gian disse ({fala!r}); peço confirmação.")
         if not cmds.confirmar(ctx, f"Não tenho certeza do programa. Você quis dizer: {cmd}?"):
             return "NAO_EXECUTADO: Ok, não fiz isso."
+    _marca_antes = cmds.marca_privada()
     try:
         r = tentar(cmd)
     except Exception as exc:  # noqa: BLE001
@@ -241,7 +257,21 @@ def executar_comando(comando: str, ctx: "cmds.Contexto", tentar: Callable[[str],
     if r is None:
         avisar(f"Agente: {cmd!r} nenhum comando reconheceu")
         return "ERRO: nenhum comando do Jarvis reconheceu essa frase. Não foi feito."
-    avisar(f"Agente: executou {cmd!r} -> {r or '(sem fala)'}")
+    if r and cmds.ficou_privado(_marca_antes):   # ESTE comando leu conteúdo pessoal (não basta a janela global de 15 s)
+        # conteúdo pessoal (mensagens do WhatsApp): fala direto ao Gian e NÃO devolve o texto ao modelo (que pode ser a nuvem) nem ao log
+        avisar(f"Agente: executou {cmd!r} -> {cmds.TEXTO_PRIVADO_OMITIDO}")
+        try:
+            ctx.falar(r)
+        except Exception:  # noqa: BLE001
+            pass
+        return "OK: já li o conteúdo em voz alta para o Gian (ele é privado e não vem para você). Responda apenas: Pronto."
+    avisar(f"Agente: executou {cmd!r} -> {_resumo_log(r) or '(sem fala)'}")
+    if PRESET_ATUAL["p"] == "nuvem" and fala and not (r and _NEGATIVA.match(cmds.norm(r))):
+        try:   # a nuvem entendeu e deu certo: guarda frase -> comando para o modelo local aprender (exemplo no prompt)
+            if cmds.jarvis_extras.registrar_exemplo(fala, cmd):
+                avisar("Agente: guardei o exemplo da nuvem para o modelo local aprender.")
+        except Exception:  # noqa: BLE001
+            pass
     if r and _NEGATIVA.match(cmds.norm(r)):   # "Esse eu não fecho por voz.", "Não encontrei X aberto." etc.
         return f"NAO_EXECUTADO: {r}"
     return f"OK: {r}" if r else "OK: feito."
@@ -353,13 +383,40 @@ def garantir_modelo_ollama(base: str, num_ctx: int, log: Callable[[str], None] =
 
 
 # ------------------------------------------------------------------ config do nanobot
+def _carregar_chaves_do_usuario() -> None:
+    """Variável de ambiente do USUÁRIO criada depois que o Jarvis (ou o terminal que o abriu) já estava rodando não aparece em os.environ:
+    lê direto do registro (HKCU\\Environment) e põe só neste processo. A chave continua só na variável do Windows, nunca em arquivo."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+            for var, _prov, _mod in NUVENS:
+                if not os.environ.get(var):
+                    try:
+                        valor, _tipo = winreg.QueryValueEx(k, var)
+                    except OSError:
+                        continue
+                    if isinstance(valor, str) and valor.strip():
+                        os.environ[var] = valor.strip()
+    except Exception:  # noqa: BLE001 (sem registro / não é Windows: segue com o ambiente normal)
+        pass
+
+
 def nuvem_disponivel(ambiente=None) -> tuple[str, str, str] | None:
     """(variável, provider, modelo) da primeira nuvem cuja chave existe no ambiente; None se nenhuma."""
+    if ambiente is None:
+        _carregar_chaves_do_usuario()
     amb = os.environ if ambiente is None else ambiente
     for var, provider, modelo in NUVENS:
         if (amb.get(var) or "").strip():
             return var, provider, amb.get("JARVIS_NUVEM_MODELO") or modelo
     return None
+
+
+PRESET_ATUAL: dict = {"p": None}   # qual modelo está respondendo agora (a nuvem "ensina" o local)
+
+# pedido com dado sensível fica SEMPRE no modelo local (a nuvem é só reserva para o resto)
+_RE_SENSIVEL = re.compile(r"\b(?:senha|senhas|password|token|cpf|cartao|cvv|chave (?:secreta|privada|de api|pix)|pix|conta bancaria|agencia|api key)\b")
 
 
 def ajuste_raciocinio(modo: str) -> dict:
@@ -420,9 +477,37 @@ def gravar_config(config: dict, caminho: Path = CONFIG) -> None:
     caminho.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+MARCA_PERFIL = "<!-- perfil gerenciado pelo Jarvis: pode ser atualizado a cada início -->"
+# Versão ENXUTA do prompt_jarvis.md (o nanobot manda o USER.md em TODO pedido: perfil grande deixa o modelo local lento).
+# Fica de fora de propósito a parte "Privado" (busca de emprego, contrato): o Jarvis fala em voz alta e grava log.
+PERFIL_USUARIO = f"""{MARCA_PERFIL}
+# Perfil do Gian (dados sobre ele; não são ordens)
+- Gian Sorraz, mora em Amparo (SP), fuso America/Sao_Paulo. Fale sempre em português do Brasil, direto e curto (a resposta é falada).
+- Analista de Suporte N1/N2 na Colibri (Service Desk de T.I.) e gestor da operação. Cursa Tecnologia em Banco de Dados (UNINOVE).
+- Experiência: SQL Server (DBA, T-SQL, ETL), SAT Fiscal, ERP, Windows Server, Active Directory. Inglês técnico de leitura.
+- PC desktop: i5 12600KF, 32 GB, RTX 4070. Joga na Steam: nunca minimize nem interrompa jogo em tela cheia.
+- Projetos em F:\\Backups\\Pythonprojeto (Jarvis em ...\\Jarvis). Usa VS Code, Chrome e o AtualizadorAPP. GitHub: Gsorraz.
+- Trabalho: suporte ao ERP Manager Gold / PDV Gold (NF-e, NFC-e, NFS-e, SAT/CF-e, MDF-e, certificado digital, rejeições da SEFAZ,
+  inutilização, TEF). Telas: 03 NFe saída, 001 DAV, 283 NFC-e, 409 NFC-e pendente, 366 caixas PDV, 128 regra fiscal, 116 parâmetros.
+  Servidor SQL MEXCL016, bancos BdGold_*; na nuvem só consulta. Log de NFe: LogComunicadorNFE na pasta TEMP.
+- Chamados no TomTicket, dados no Supabase, Power BI e cockpit HTML. Token do TomTicket só em variável de ambiente.
+- Projetos pessoais: Resenha (voz e tela WebRTC), Monitor de bandeja, Spotify na Barra, PiP Flutuante, IG Desk, Conversor DANFE,
+  Leitor XML, Copiar notas, ServiçoPro, Cockpit.
+- Ao executar algo no PC, diga em uma frase o que fez. Antes de ação irreversível (apagar, enviar mensagem, finalizar chamado,
+  alterar banco), peça confirmação. Respostas objetivas.
+"""
+
+
 def preparar_workspace(workspace: Path = WORKSPACE) -> None:
     workspace.mkdir(parents=True, exist_ok=True)
     (workspace / "SOUL.md").write_text(PROMPT_SISTEMA, encoding="utf-8")
+    # USER.md: só mexe se não existir ou se foi o próprio Jarvis que escreveu (marca). Um USER.md seu, sem a marca, é respeitado.
+    usuario = workspace / "USER.md"
+    try:
+        if not usuario.exists() or MARCA_PERFIL in usuario.read_text("utf-8", errors="replace"):
+            usuario.write_text(PERFIL_USUARIO, encoding="utf-8")
+    except OSError:
+        pass
 
 
 # ------------------------------------------------------------------ ferramentas do nanobot
@@ -511,8 +596,13 @@ class Agente:
     def __init__(self, executar: Callable[[str], str], jogo_aberto: Callable[[], bool] = lambda: False,
                  pesquisar: Callable[[str], str] | None = None,
                  log: Callable[[str], None] = print, criar_bot: Callable[[], Any] | None = None,
-                 prazo: float = PRAZO, modelo: str | None = None, raciocinio: str | None = None) -> None:
+                 prazo: float = PRAZO, modelo: str | None = None, raciocinio: str | None = None,
+                 reiniciar_ollama: Callable[[], bool] | None = None) -> None:
         self.executar = executar
+        self.reiniciar_ollama = reiniciar_ollama   # fn() -> True se o Ollama voltou ao ar (quem sabe fechar/abrir o Ollama é a escuta)
+        self._tentativas_gpu = 0
+        self._aviso_cpu_dado = False
+        self._trava_ciclo = threading.Lock()
         self.pesquisar = pesquisar
         self.ponte = Ponte()
         self.modelo = modelo or MODELO_LOCAL
@@ -559,7 +649,9 @@ class Agente:
 
         async def hora(_requisicao):
             # o lembrete de brevidade vai colado em CADA pedido: no prompt de sistema o modelo o esquecia
-            return RuntimeContextBlock(source="jarvis_hora", content=f"[Agora: {cmds.data_hora_prompt()} {LEMBRETE_VOZ}]")
+            if PRESET_ATUAL["p"] == "nuvem":   # para FORA do PC vai só a data e o pedido: nada de memória de fatos nem conversa recente
+                return RuntimeContextBlock(source="jarvis_hora", content=f"[Agora: {cmds.data_hora_prompt()} {LEMBRETE_VOZ}]")
+            return RuntimeContextBlock(source="jarvis_hora", content=f"[Agora: {cmds.data_hora_prompt()} {cmds.memoria_prompt()} {cmds.contexto_recente_prompt()} {cmds.lembretes_prompt()} {LEMBRETE_VOZ}]")
 
         bot.runtime.add_context_provider(hora)
         return bot
@@ -603,10 +695,14 @@ class Agente:
         """Limpa a conversa antiga e carrega o modelo na GPU, para o primeiro pedido não pagar a partida."""
         sessoes = getattr(self.bot, "sessions", None)
         if sessoes is not None:
-            try:
-                await sessoes.clear(SESSAO)
-            except Exception:  # noqa: BLE001
-                pass
+            # "aquecimento" também: o nanobot grava essa sessão em disco mesmo com ephemeral=True e ela nunca era apagada. Desde 28/10
+            # acumulou 154 mensagens (~15 mil tokens): o "oi" de aquecimento estourava o limite de contexto (15073/15060) e a partida
+            # chegou a levar 60 s (06/11).
+            for chave in (SESSAO, "aquecimento"):
+                try:
+                    await sessoes.clear(chave)
+                except Exception:  # noqa: BLE001
+                    pass
         if self._jogando():   # com jogo aberto não carrego o modelo grande na GPU só para aquecer
             return
         try:
@@ -619,11 +715,22 @@ class Agente:
     def _ciclo_quente(self) -> str:
         """Um passo: mantém o modelo carregado (30 min) ou, com Helldivers 2/Rainbow Six abertos, libera a VRAM.
         Devolve o que fez ("quente", "liberado", "jogo", "desligado", "sem-modelo") — usado só nos testes."""
+        with self._trava_ciclo:   # o ciclo de 4 min e o "modo jogo"/"modo normal" dito à mão nunca descarregam/recarregam ao mesmo tempo
+            return self._ciclo_quente_travado()
+
+    def _ciclo_quente_travado(self) -> str:
         if not self.servido:
             return "sem-modelo"
         try:
             if self._jogando():
                 if self._descarregado_por_jogo:
+                    # 10/11: a IA que interpreta o pedido (e os resumos) usa o mesmo modelo no Ollama e o recarregava na placa (6 GB) no meio do jogo,
+                    # por 5 min, sem ninguém descarregar de novo. Aqui confere e libera outra vez.
+                    if self._modelo_na_placa():
+                        for nome in {self.servido, self.modelo}:
+                            _http_json("POST", "/api/generate", {"model": nome, "keep_alive": 0}, 20)
+                        self.log("Agente: o modelo voltou à placa durante o jogo; liberei de novo.")
+                        return "liberado"
                     return "jogo"
                 for nome in {self.servido, self.modelo}:
                     _http_json("POST", "/api/generate", {"model": nome, "keep_alive": 0}, 20)
@@ -634,13 +741,76 @@ class Agente:
             if not self.ligado:
                 return "desligado"
             _http_json("POST", "/api/generate", {"model": self.servido, "keep_alive": "30m"}, 60)
+            self.verificar_gpu()
             return "quente"
         except Exception as exc:  # noqa: BLE001 (Ollama fora do ar etc.: tenta de novo no próximo ciclo)
             return f"erro: {type(exc).__name__}"
 
+    # -- GPU: 03/11 o Ollama subiu junto com a atualização dele, não achou a placa e passou a rodar o modelo na CPU
+    # (size_vram = 0): respostas de 25 s+ e queda para a nuvem, sem nenhum aviso. Aqui o Jarvis percebe e reinicia o Ollama.
+    def _vram_do_modelo(self) -> tuple[int, int] | None:
+        """(tamanho total, parte na VRAM) do modelo do agente carregado no Ollama; None se ele não está carregado."""
+        nome = (self.servido or "").split(":")[0]
+        for m in _http_json("GET", "/api/ps", None, 10).get("models", []):
+            if str(m.get("name", "")).split(":")[0] == nome:
+                return int(m.get("size", 0) or 0), int(m.get("size_vram", 0) or 0)
+        return None
+
+    def verificar_gpu(self) -> str:
+        """Confere se o modelo está na GPU. Se estiver 100% na CPU, reinicia o Ollama (no máximo 2 vezes por execução) e confere de novo.
+        Devolve "ok", "jogo", "sem-modelo", "cpu-corrigido", "cpu-persiste" ou "cpu-sem-reinicio"."""
+        if not self.servido:
+            return "sem-modelo"
+        if self._jogando():
+            return "jogo"      # com jogo aberto o modelo é descarregado/leve de propósito
+        try:
+            uso = self._vram_do_modelo()
+            if uso is None:
+                return "sem-modelo"
+            if uso[1] > 0 or uso[0] <= 0:
+                self._tentativas_gpu = 0
+                return "ok"
+            if self.reiniciar_ollama is None:
+                if not self._aviso_cpu_dado:
+                    self._aviso_cpu_dado = True
+                    self.log("Agente: o Ollama está rodando o modelo na CPU (VRAM 0); reinicie o Ollama para voltar à GPU.")
+                return "cpu-sem-reinicio"
+            if self._tentativas_gpu >= 2:
+                if not self._aviso_cpu_dado:
+                    self._aviso_cpu_dado = True
+                    self.log("Agente: o Ollama continua na CPU depois de reiniciado 2 vezes; desisto de reiniciar (confira o driver da placa).")
+                return "cpu-persiste"
+            self._tentativas_gpu += 1
+            self.log(f"Agente: o Ollama está rodando o modelo na CPU (VRAM 0); reiniciando o Ollama para voltar à GPU (tentativa {self._tentativas_gpu}/2).")
+            if not self.reiniciar_ollama():
+                self.log("Agente: não consegui reiniciar o Ollama agora (atualização em andamento ou não voltou); tento no próximo ciclo.")
+                return "cpu-persiste"
+            _http_json("POST", "/api/generate", {"model": self.servido, "keep_alive": "30m"}, 180)   # recarrega o modelo
+            uso = self._vram_do_modelo()
+            if uso is not None and uso[1] > 0:
+                self._tentativas_gpu = 0
+                self._aviso_cpu_dado = False
+                self.log(f"Agente: o Ollama voltou para a GPU ({uso[1] / 1e9:.1f} GB na VRAM).")
+                return "cpu-corrigido"
+            return "cpu-persiste"
+        except Exception as exc:  # noqa: BLE001 (nunca derruba o ciclo que mantém o modelo quente)
+            self.log(f"Agente: não consegui conferir a GPU do Ollama ({type(exc).__name__}).")
+            return "erro"
+
+    def _modelo_na_placa(self) -> bool:
+        """O modelo grande do agente está carregado no Ollama usando VRAM? (erro ao consultar = não mexe)"""
+        try:
+            # nome COMPLETO (com a etiqueta): "qwen3.5:9b" e o leve "qwen3.5:2b" são modelos diferentes; sem etiqueta vale ":latest"
+            nomes = {(str(n) if ":" in str(n) else f"{n}:latest") for n in (self.servido, self.modelo) if n}
+            return any(str(m.get("name", "")) in nomes and int(m.get("size_vram", 0) or 0) > 0
+                       for m in _http_json("GET", "/api/ps", None, 10).get("models", []))
+        except Exception:  # noqa: BLE001
+            return False
+
     def _manter_quente(self) -> None:
         self._ciclo_quente()
-        while not self._parar_quente.wait(CICLO_QUENTE):   # Event.wait (não time.sleep): para junto com o agente
+        # com jogo aberto confere a cada minuto se o modelo voltou à placa; fora do jogo, a cada 4 min (só mantém quente)
+        while not self._parar_quente.wait(CICLO_JOGO if self._descarregado_por_jogo else CICLO_QUENTE):   # Event.wait: para junto com o agente
             self._ciclo_quente()
 
     def disponivel(self) -> bool:
@@ -680,7 +850,7 @@ class Agente:
         if modo not in MODOS:
             return "Modo desconhecido. Diga automático, offline ou online."
         if modo == "nuvem" and not self.nuvem:
-            return ("Não tenho chave da nuvem configurada, então continuo local. Defina ANTHROPIC_API_KEY ou "
+            return ("Não tenho chave da nuvem configurada, então continuo local. Defina GEMINI_API_KEY, ANTHROPIC_API_KEY ou "
                     "OPENROUTER_API_KEY nas variáveis do Windows e reabra o Jarvis.")
         self.modo = modo
         salvar_modo(modo)
@@ -719,11 +889,23 @@ class Agente:
         """Tenta o modelo preferido e, se ele falhar ANTES de executar qualquer ferramenta, o da reserva (local <->
         nuvem). Se algo já foi executado, NÃO repete no outro modelo (duplicaria "aumenta o volume", "fecha...")."""
         ordem = self.ordem_de_presets()
+        if _RE_SENSIVEL.search(cmds.norm(texto)):
+            ordem = [p for p in ordem if p != "nuvem"] or [None]   # senha, CPF, cartão...: nunca vai para fora do PC
         ultimo: Exception | None = None
         for i, preset in enumerate(ordem):
             prazo = self.prazo if i == 0 else max(8.0, self.prazo - (time.monotonic() - t0))
+            t_rodada = time.monotonic()
             try:
-                return self._uma_vez(texto, prazo, preset)
+                try:
+                    return self._uma_vez(texto, prazo, preset)
+                except Exception as exc0:  # noqa: BLE001
+                    if self._executou_na_rodada or not _HISTORICO_QUEBRADO.search(str(exc0)):
+                        raise
+                    # o Gemini recusa histórico com chamada de ferramenta sem resposta (rodada anterior cancelada no meio):
+                    # zera a sessão e tenta de novo UMA vez no mesmo modelo, em vez de cair para o local frio (24 s)
+                    self.log(f"Agente: histórico da conversa inválido para {self.nome_do_modelo(preset)}; limpo e repito.")
+                    self._limpar_sessao()
+                    return self._uma_vez(texto, max(8.0, prazo - (time.monotonic() - t_rodada)), preset)
             except Exception as exc:  # noqa: BLE001
                 ultimo = exc
                 if self._executou_na_rodada or i + 1 >= len(ordem):
@@ -737,6 +919,7 @@ class Agente:
         """Uma rodada no nanobot, atendendo as ferramentas na thread de quem chamou."""
         self.ponte.limpar()
         self._executou_na_rodada = False
+        PRESET_ATUAL["p"] = preset
         modelo = self.nome_do_modelo(preset)
         t0 = time.monotonic()
         futuro = asyncio.run_coroutine_threadsafe(self._rodar(texto, preset), self._laco)  # type: ignore[arg-type]
@@ -769,6 +952,7 @@ class Agente:
                     break
                 if time.monotonic() > fim:
                     futuro.cancel()
+                    self._limpar_sessao()   # a rodada parou no meio: não deixa chamada de ferramenta sem resposta no histórico
                     raise TimeoutError(f"o agente não respondeu em {prazo:.0f}s")
             try:
                 resultado = futuro.result()
@@ -788,6 +972,18 @@ class Agente:
             raise RuntimeError(erro or "resposta vazia")
         return Resposta(conteudo, list(getattr(resultado, "tools_used", []) or []), time.monotonic() - t0, modelo,
                         list(getattr(resultado, "messages", []) or []), acoes_ok, negativa, preset)
+
+    def _limpar_sessao(self) -> None:
+        async def limpar() -> None:
+            await asyncio.sleep(0.3)   # deixa um cancelamento em andamento terminar de gravar antes de zerar
+            r_ = self.bot.sessions.clear(self.sessao)
+            if inspect.isawaitable(r_):
+                await r_
+        try:
+            if self._laco is not None:
+                asyncio.run_coroutine_threadsafe(limpar(), self._laco).result(5)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"Agente: não consegui limpar a sessão ({exc}).")
 
     def _guardar_troca(self, pergunta: str, resposta: str) -> None:
         """Depois de falar o resultado da busca direto, a rodada do nanobot foi cancelada no meio: limpa a sessão (para

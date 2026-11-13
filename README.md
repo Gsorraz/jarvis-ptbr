@@ -29,7 +29,13 @@ Whisper para ouvir, Kokoro para falar e um modelo do Ollama (ex.: `qwen3.5:9b`) 
 | `jarvis_ia.py` / `jarvis_agente.py` | Interpretação de pedidos soltos pelo modelo local / agente com ferramentas |
 | `jarvis_hud.py` | Pop-up animado |
 | `jarvis_pastas.py` | Índice das pastas do PC para abrir por voz |
-| `vozes/` | Voz Kokoro ONNX (vozes pt-BR Dora, Alex e Santa) |
+| `vozes/` | Voz Kokoro ONNX (vozes pt-BR Dora, Alex e Santa), voz Chatterbox opcional e dicionário de pronúncia (`pronuncia.py`) |
+| `chatterbox/` | Servidor local de voz Chatterbox Multilingual PT-BR na GPU (venv próprio) + instalador |
+| `jarvis_remoto.py`, `app_celular/` | Jarvis no celular: app Android (ou navegador) fala com o PC pela rede local ou Tailscale; desligado por padrão |
+| `jarvis_zap.py` | WhatsApp por voz: lê (só leitura) as notificações do WhatsApp Desktop/Phone Link guardadas pelo Windows |
+| `jarvis_diag.py` | "O programa X não abre, analisa": lê o log de Aplicativo do Windows e explica a falha |
+| `jarvis_base.py` | Busca offline numa base de conhecimento em `.md` (seus próprios arquivos em `~/.openjarvis/base-conhecimento/`) |
+| `jarvis_painel.py` | Janela para mostrar e copiar um texto (SQL, comando) que o Jarvis explicou |
 | `jarvis_calibrar.py` | Mede o microfone e sugere a sensibilidade da ativação |
 | `testes_jarvis.py`, `testes/` | Testes de lógica e simulações sem microfone |
 
@@ -47,3 +53,10 @@ Requisitos: Windows 10/11, [Ollama](https://ollama.com) com um modelo baixado, G
 - Config do OpenJarvis: `%USERPROFILE%\.openjarvis\config.toml` (modelo, voz, idioma).
 - Spotify: o Client ID do seu app do Spotify fica em `%USERPROFILE%\.openjarvis\spotify.json` (fora do Git).
 - Variáveis úteis: `JARVIS_LIMIAR` (sensibilidade), `JARVIS_AGENTE=0` (desliga o agente), `JARVIS_JOGOS=a,b` (jogos que bloqueiam ações de janela).
+
+## Acesso pelo celular (opcional)
+Fica **desligado** até você dizer "Jarvis, liga o acesso pelo celular". Só aceita aparelhos da rede local e da faixa do
+Tailscale (100.64.0.0/10), com código de pareamento. `liberar-porta-celular.ps1` abre a porta 8765 só para essas redes;
+`configurar-tailscale.ps1` faz o mesmo para usar fora de casa. O APK é montado a partir de `app_celular/`
+(gere sua própria chave de assinatura; ela não vai para o Git).
+

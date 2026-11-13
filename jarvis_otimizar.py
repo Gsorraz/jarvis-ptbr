@@ -1073,6 +1073,56 @@ def _nome_do_processo(pid) -> str:
     return next((p["nome"] for p in _processos_ativos() if p["pid"] == pid), "")
 
 
+def _monitor_da_janela(hwnd):
+    """(id do monitor, é o principal?) onde a janela está (o monitor com mais área dela); None se não der para saber."""
+    try:
+        import ctypes.wintypes as wt
+
+        class _MI(ctypes.Structure):
+            _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+        u = c._dll("user32")
+        u.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        u.MonitorFromWindow.restype = ctypes.c_void_p
+        u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MI)]
+        hmon = u.MonitorFromWindow(hwnd, 2)   # MONITOR_DEFAULTTONEAREST
+        mi = _MI()
+        mi.cbSize = ctypes.sizeof(_MI)
+        if not hmon or not u.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return None
+        return int(hmon), bool(mi.dwFlags & 1)   # MONITORINFOF_PRIMARY
+    except Exception:  # noqa: BLE001
+        return None
+
+
+NOMES_TELA = {"segunda": "segunda tela", "principal": "tela principal"}
+
+
+def _achar_player_na_tela(alvo: str | None, onde: str):
+    """(hwnd, chave) do player que está na "segunda" tela (qualquer monitor que não seja o principal) ou na "principal"."""
+    chaves = [(k, s) for k, s in PLAYERS if alvo in (None, k)]
+    for hwnd, pid, titulo in _janelas_visiveis():
+        tl = titulo.lower()
+        if "mozilla firefox" in tl or _nome_do_processo(pid) not in PROCESSOS_PLAYER:
+            continue
+        mon = _monitor_da_janela(hwnd)
+        if mon is None or (onde == "segunda") == mon[1]:
+            continue
+        for k, s in chaves:
+            if s in tl:
+                return hwnd, k
+    return None
+
+
+def _qual_tela(t: str) -> str | None:
+    """"na segunda tela / no outro monitor / monitor 2" -> "segunda"; "na tela principal / monitor 1" -> "principal"; senão None. t já normalizada."""
+    if re.search(r"\b(?:segunda|segundo|outra|outro|secundari[ao]|2a|2o|dois) (?:tela|monitor|display)\b|\b(?:monitor|tela|display) (?:2|dois|secundari[ao]|segunda|segundo)\b", t):
+        return "segunda"
+    if re.search(r"\b(?:principal|primeira|primeiro|1a|1o) (?:tela|monitor|display)\b|\b(?:monitor|tela|display) (?:1|um|principal|primeira|primeiro)\b", t):
+        return "principal"
+    return None
+
+
 def _achar_player(alvo: str | None):
     """(hwnd, chave) do player: o da frente se já for um; senão procura pelo título. O processo da janela precisa ser
     um navegador (que não seja o Firefox) ou um player de vídeo."""
@@ -1093,12 +1143,14 @@ def _achar_player(alvo: str | None):
     return None
 
 
-def _executar_video(acao: str, alvo: str | None, vezes: int = 1) -> str:
+def _executar_video(acao: str, alvo: str | None, vezes: int = 1, onde: str | None = None, ctx=None) -> str:
     if acao == "pausa" and not alvo:
         c._tecla(c.VK_PLAY_PAUSA)  # tecla de mídia: não precisa de foco nem de aba
         return ""
-    player = _achar_player(alvo)
+    player = _achar_player_na_tela(alvo, onde) if onde else _achar_player(alvo)
     em_tela_cheia = c._tela_cheia()
+    if not player and onde:
+        return f"Não achei {alvo or 'um player de vídeo'} aberto na {NOMES_TELA[onde]}."
     if not player:
         # vídeo em aba de fundo / janela minimizada: o título da janela mostra outra aba, mas as teclas de mídia
         # chegam ao player do mesmo jeito (sem foco, sem trazer janela, sem mexer no jogo)
@@ -1125,27 +1177,61 @@ def _executar_video(acao: str, alvo: str | None, vezes: int = 1) -> str:
             return "Tem um aplicativo em tela cheia na frente. Não mexi em nada."
         return f"Não achei {alvo or 'um player de vídeo'} aberto numa janela visível."
     hwnd, chave = player
-    if hwnd != _primeiro_plano()[0]:
-        if em_tela_cheia:  # trazer o Chrome para a frente tiraria o jogo da tela
-            return "Tem um aplicativo em tela cheia na frente. Não troquei de janela."
-        _focar(hwnd)
-        if _primeiro_plano()[0] != hwnd:   # o Windows pode negar o foco: sem a janela certa na frente, nenhuma tecla sai
-            return "Não consegui trazer o player para a frente, então não mexi em nada."
-    teclas = _TECLAS.get(chave, {}).get(acao) or _TECLAS["padrao"].get(acao)
-    if not teclas:
-        return "Esse player não tem atalho para isso."
-    for _ in range(max(1, vezes)):
-        if len(teclas) > 1:
-            c._combo(*teclas)
-        else:
-            c._tecla(teclas[0])
-        time.sleep(0.08)
-    return ""
+    frente = _primeiro_plano()[0]
+    devolver = None   # janela que estava na frente (o jogo): recebe o foco de volta depois da tecla
+    if hwnd != frente:
+        if em_tela_cheia:
+            mon_player, mon_frente = _monitor_da_janela(hwnd), _monitor_da_janela(frente)
+            if not (mon_player and mon_frente and mon_player[0] != mon_frente[0]):
+                # mesma tela do jogo (ou não deu para saber): trazer o Chrome para a frente tiraria o jogo da tela
+                return "Tem um aplicativo em tela cheia na frente. Não troquei de janela."
+            # o player está em OUTRA tela: o jogo continua onde está; só preciso dar foco ao player por um instante para a tecla chegar
+            jogo = _jogo_aberto_nome()
+            if ctx is None or not c.confirmar(ctx, (f"O {jogo} está aberto na outra tela. " if jogo else "Tem um aplicativo em tela cheia na outra tela. ")
+                                              + "Para mexer no vídeo da " + ("segunda tela" if not mon_player[1] else "tela principal")
+                                              + " preciso dar foco à janela dele por um instante, e isso pode te tirar da partida. Depois devolvo o foco. Quer mesmo?"):
+                return "Ok, não mexi em nada."
+            devolver = frente
+    try:
+        if hwnd != frente:
+            _focar(hwnd)
+            if _primeiro_plano()[0] != hwnd:   # o Windows pode negar o foco: sem a janela certa na frente, nenhuma tecla sai
+                return "Não consegui trazer o player para a frente, então não mexi em nada."
+        teclas = _TECLAS.get(chave, {}).get(acao) or _TECLAS["padrao"].get(acao)
+        if not teclas:
+            return "Esse player não tem atalho para isso."
+        for _ in range(max(1, vezes)):
+            if len(teclas) > 1:
+                c._combo(*teclas)
+            else:
+                c._tecla(teclas[0])
+            time.sleep(0.08)
+        if devolver:
+            time.sleep(0.4)   # o navegador precisa processar a tecla (tela cheia) antes de perder o foco
+        return ""
+    finally:
+        if devolver:   # o foco volta ao jogo em QUALQUER saída (foco negado, player sem atalho, erro ao mandar a tecla)
+            try:
+                _focar(devolver)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _jogo_aberto_nome() -> str:
+    try:
+        import jarvis_hud
+
+        return jarvis_hud.jogo_aberto() or ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 _VERBO_VIDEO = r"(?:deix|colo|bot|pon|poe|ativ|lig|mud|sai|tir|volt|desativ|fa[zc]|abr|entr)\w*"
-_RE_TELA_CHEIA = (rf"^(?:{_VERBO_VIDEO}(?: [a-z]+){{0,5}} (?:tela cheia|fullscreen|full screen)|"
-                  r"(?:(?:o|a) )?(?:tela cheia|fullscreen|full screen)|(?:(?:o|a) )?(?:video|filme|player|youtube|netflix|vlc|twitch)(?: em)? (?:tela cheia|fullscreen|full screen))$")
+_ONDE_TELA = (r"(?: (?:na|no|da|do|pra|para|pro|em)(?: (?:a|o|minha|meu))? (?:"
+              r"(?:segunda|segundo|outra|outro|secundaria|secundario|principal|primeira|primeiro|2a|2o|1a|1o|dois|um|2|1) (?:tela|monitor|display)|"
+              r"(?:tela|monitor|display) (?:principal|secundaria|secundario|segunda|segundo|primeira|primeiro|2|1|dois|um)))?")   # "na segunda tela", "no monitor 2": tudo ou nada
+_RE_TELA_CHEIA = (rf"^(?:{_VERBO_VIDEO}(?: [a-z]+){{0,7}} (?:tela cheia|fullscreen|full screen)|"
+                  r"(?:(?:o|a) )?(?:tela cheia|fullscreen|full screen)|(?:(?:o|a) )?(?:video|filme|player|youtube|netflix|vlc|twitch)(?: em)? (?:tela cheia|fullscreen|full screen))" + _ONDE_TELA + r"$")
 _RE_MODO_TEATRO = rf"^(?:{_VERBO_VIDEO}(?: [a-z]+){{0,3}} )?modo teatro$"
 _RE_MINI = rf"^(?:{_VERBO_VIDEO}(?: [a-z]+){{0,3}} )?(?:mini ?player|mini player)$"
 
@@ -1158,7 +1244,7 @@ def _video(f: Fala, ctx: Contexto) -> str | None:
     alvo = ma.group(1) if ma else None
     if re.match(_RE_TELA_CHEIA, t):
         sair = re.search(r"\b(?:sai|sair|saia|tira|tirar|tire|desativa|desativar|volta|voltar|sem)\b", t)
-        return _executar_video("sair_tela_cheia" if sair else "tela_cheia", alvo)
+        return _executar_video("sair_tela_cheia" if sair else "tela_cheia", alvo, onde=_qual_tela(t), ctx=ctx)
     if re.match(_RE_MODO_TEATRO, t):
         return _executar_video("teatro", alvo)
     if re.match(_RE_MINI, t):

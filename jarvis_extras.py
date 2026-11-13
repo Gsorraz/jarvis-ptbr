@@ -11,9 +11,15 @@ Regras que continuam valendo (pedidas pelo Gian):
 
 from __future__ import annotations
 
+import datetime as dt
+import difflib
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
+import threading
 import subprocess
 import sys
 import time
@@ -36,7 +42,8 @@ TIPOS_SCRIPT = {".ps1", ".bat", ".cmd", ".py", ".exe"}
 ESQUEMAS_PERMITIDOS = {"http", "https", "steam", "spotify", "mailto", "ms-settings", "com.epicgames.launcher"}
 
 # gancho ligado pela escuta: o agente (modo online/offline). definir(modo) -> fala; ler() -> modo atual
-GANCHO_AGENTE: dict = {"definir": None, "ler": None, "sensibilidade": None}
+GANCHO_AGENTE: dict = {"definir": None, "ler": None, "sensibilidade": None, "executar": None}
+ARQ_ATALHOS = c.PASTA / "comandos-voz.json"   # atalhos criados POR VOZ (o comandos.json continua só seu, escrito à mão)
 
 
 # ------------------------------------------------------------------ janela da frente
@@ -188,7 +195,16 @@ def _selecao(f: Fala, ctx: Contexto) -> str | None:
     t = f.t
     m = re.match(r"^(?:qual (?:e )?(?:a |o )?)?(?P<v>traduz\w*|resum\w*|le|ler|leia|explic\w*|corrig\w*|fala|diz|reescrev\w*"
                  r"|som[ae]r?|somando|calcul\w*|total|medi\w*|maior|menor)\b.*\bselec\w*\b(?P<resto>.*)$", t)
+    if not m:
+        # "soma esses números que estão na tela" / "soma isso": para contas, "na tela" e "esses/isso" também valem
+        m = re.match(r"^(?:qual (?:e )?(?:a |o )?)?(?P<v>som[ae]r?|somando|calcul\w*|total|medi\w*|maior|menor)\b"
+                     r"(?=.*\b(?:na tela|esses|essas|isso|disso|aqui|destacad\w*|marcad\w*)\b)(?P<resto>.*)$", t)
     if not m or len(t.split()) > 14:
+        return None
+    # "some isso da tela" / "some com o texto" é sumir, não somar; "maior preço aqui na loja" não é conta com o selecionado
+    if re.match(r"^(?:qual (?:e )?(?:a |o )?)?some\b", t) and re.search(r"^(?:qual (?:e )?(?:a |o )?)?some (?:com|da|do|de)\b|\b(?:da|do|de|com) (?:tela|texto|pagina)\b", t):
+        return None
+    if re.match(r"^(?:qual (?:e )?(?:a |o )?)?(?:maior|menor|total|medi\w*|calcul\w*)\b", t) and not re.search(r"\b(?:valor|valores|numero|numeros|conta|isso|disso|selec\w*)\b", t):
         return None
     _h, _tit, nome = _janela_da_frente()
     # Ctrl+Insert copia como Ctrl+C, mas NUNCA interrompe um programa: por isso vale também no terminal e no VS Code
@@ -209,7 +225,7 @@ def _selecao(f: Fala, ctx: Contexto) -> str | None:
     if not selecionado or selecionado == marca:
         if antigo is not None:
             c.escrever_area(antigo)
-        return "Não vi nenhum texto selecionado."
+        return "Não vi nenhum texto selecionado. Selecione os números com o mouse e peça de novo."
     if nome in ("code", "cursor", "windsurf") and selecionado.endswith("\n") and selecionado.count("\n") == 1:
         # sem seleção, o editor copia a LINHA do cursor (com a quebra no fim): não é o que foi selecionado
         if antigo is not None:
@@ -225,6 +241,130 @@ def _selecao(f: Fala, ctx: Contexto) -> str | None:
     if verbo.startswith(("le", "leia", "fala", "diz", "resum", "explic")) and antigo is not None:
         c.escrever_area(antigo)   # só leu/resumiu: devolve o que você tinha copiado antes
     return resposta
+
+
+# ------------------------------------------------------------------ conta passo a passo: "Jarvis, soma." -> você seleciona e diz "esse"
+_OPERACOES = {"som": "soma", "med": "media", "mul": "multiplicacao", "sub": "subtracao"}
+_NOME_OP = {"soma": "Soma", "media": "Média", "multiplicacao": "Produto", "subtracao": "Resultado"}
+_RE_INICIA_CONTA = (r"^(?:(?:vamos|quero|preciso|vou|bora) )?(?:(?:fazer|faz|inici\w+|comec\w+) )?(?:(?:uma|um|a|o) )?"
+                    r"(?P<op>som[ae]r?|soma|media|multiplic\w+|subtra\w+)(?: (?:de|dos|das|uns|alguns|uns e outros))?(?: (?:valores|numeros))?$")
+_CONTA_FIM = re.compile(r"\b(?:total|resultado|fim|terminei|terminou|acabou|acabei|so isso|e so|quanto deu|ja deu|finaliza\w*|fecha a conta|pode somar|"
+                        r"qual o total)\b")
+_CONTA_CANCELA = re.compile(r"\b(?:cancela\w*|deixa pra la|esquece|para tudo|chega)\b")
+_CONTA_DESFAZ = re.compile(r"\b(?:desfaz\w*|errei|volta|tira o ultimo|apaga o ultimo|esse nao)\b")
+_CONTA_PEGA = re.compile(r"\b(?:esse|este|isso|pega\w*|anota|adiciona|mais|proximo|vai|ok|certo|pronto|feito|selecionei|selecionado|essa)\b")
+MAX_PASSOS_CONTA = 40
+
+
+def _valores_do_texto(texto: str) -> list:
+    out = []
+    for tok in _RE_NUMERO.findall(texto):
+        limpo = tok.replace(".", "").replace(",", ".") if ("," in tok or tok.count(".") > 1 or re.fullmatch(r"-?\d{1,3}\.\d{3}", tok)) else tok
+        try:
+            out.append(float(limpo))
+        except ValueError:
+            continue
+    return out
+
+
+def _resultado_da_conta(op: str, valores: list) -> float:
+    if op == "media":
+        return sum(valores) / len(valores)
+    if op == "multiplicacao":
+        r = 1.0
+        for v in valores:
+            r *= v
+        return r
+    if op == "subtracao":
+        return valores[0] - sum(valores[1:])
+    return sum(valores)
+
+
+def _copiar_selecionado(nome: str) -> str | None:
+    """Copia a seleção da janela da frente (Ctrl+Insert) e devolve o texto; devolve a área de transferência como estava."""
+    antigo = c.ler_area()
+    marca = f"__jarvis_{time.time_ns()}__"
+    c.escrever_area(marca)
+    texto = None
+    for tentativa in range(2):
+        c._combo(c.VK_CONTROL, VK_INSERT)
+        time.sleep(0.25 + 0.3 * tentativa)
+        texto = c.ler_area()
+        if texto and texto != marca:
+            break
+    if antigo is not None:
+        c.escrever_area(antigo)
+    if not texto or texto == marca:
+        return None
+    if nome in ("code", "cursor", "windsurf") and texto.endswith("\n") and texto.count("\n") == 1:
+        return None   # sem seleção, o editor copia a linha do cursor
+    return texto
+
+
+def _conta_passo_a_passo(f: Fala, ctx: Contexto) -> str | None:
+    """"Jarvis, soma." -> ele pede o primeiro valor; você seleciona na tela e diz "esse"; ele diz o total até agora e pede o
+    próximo; "total" encerra. Serve também para média, produto e subtração. Cada seleção pode ter vários números."""
+    m = re.match(_RE_INICIA_CONTA, f.t)
+    if not m:
+        return None
+    op = _OPERACOES[m.group("op")[:3]]
+    _h, _tit, nome = _janela_da_frente()
+    if nome in ("firefox", "waterfox"):
+        return "Eu não mexo no Firefox. Copie os valores e diga: soma o que eu copiei."
+    if not c.guarda_jogo(ctx, "copiar o texto selecionado"):
+        return "Ok, não copiei."
+    grupos: list = []
+    ctx.falar(f"Certo. {_NOME_OP[op]} passo a passo: selecione o primeiro valor na tela e diga: esse. Para terminar, diga: total.")
+    vazios = 0
+    for _ in range(MAX_PASSOS_CONTA):
+        fala = c.norm(ctx.ouvir() or "")
+        todos = [v for g in grupos for v in g]
+        if not fala:
+            vazios += 1
+            if vazios >= 4:
+                return (f"Parei de esperar. {_NOME_OP[op]} até agora: {_numero_br(_resultado_da_conta(op, todos))}." if todos
+                        else "Parei de esperar, não somei nada.")
+            if vazios == 2:
+                ctx.falar("Ainda estou aqui. Selecione o valor e diga: esse, ou diga: total.")
+            continue
+        vazios = 0
+        if _CONTA_CANCELA.search(fala):
+            return "Ok, cancelei a conta."
+        if _CONTA_DESFAZ.search(fala):
+            if grupos:
+                grupos.pop()
+                todos = [v for g in grupos for v in g]
+                ctx.falar("Tirei o último. " + (f"{_NOME_OP[op]}: {_numero_br(_resultado_da_conta(op, todos))}. Próximo?" if todos else "Nada somado ainda. Próximo?"))
+            else:
+                ctx.falar("Não há nada para desfazer. Próximo?")
+            continue
+        if _CONTA_FIM.search(fala):
+            if not todos:
+                return "Não somei nenhum valor."
+            return f"{_NOME_OP[op]} de {len(todos)} valor{'' if len(todos) == 1 else 'es'}: {_numero_br(_resultado_da_conta(op, todos))}."
+        if _CONTA_PEGA.search(fala) or len(fala.split()) <= 2:   # o Whisper às vezes ouve "esse" como outra palavra curta
+            _h, _tit, nome = _janela_da_frente()
+            if nome in ("firefox", "waterfox"):
+                ctx.falar("A janela da frente é o Firefox, eu não mexo nele. Troque de janela e diga: esse.")
+                continue
+            texto = _copiar_selecionado(nome)
+            novos = _valores_do_texto(texto) if texto else []
+            if not novos:
+                ctx.falar("Não vi números nessa seleção. Selecione de novo e diga: esse.")
+                continue
+            if op == "subtracao" and not grupos and len(novos) > 1:
+                novos = novos[:1]   # o primeiro valor é o de onde se tira
+            grupos.append(novos)
+            todos = [v for g in grupos for v in g]
+            if len(todos) < 2 and op in ("media", "multiplicacao", "subtracao"):
+                ctx.falar(f"Peguei {_numero_br(novos[0])}. Próximo?")
+            else:
+                ctx.falar(f"Peguei {', '.join(_numero_br(v) for v in novos[:5])}{' e outros' if len(novos) > 5 else ''}. "
+                          f"{_NOME_OP[op]}: {_numero_br(_resultado_da_conta(op, todos))}. Próximo?")
+            continue
+        ctx.falar("Não entendi. Selecione o valor e diga: esse. Para terminar, diga: total.")
+    todos = [v for g in grupos for v in g]
+    return f"Parei por aqui. {_NOME_OP[op]}: {_numero_br(_resultado_da_conta(op, todos))}." if todos else "Parei por aqui, não somei nada."
 
 
 # ------------------------------------------------------------------ modo do agente (online/offline)
@@ -275,15 +415,16 @@ def _sensibilidade(f: Fala, ctx: Contexto) -> str | None:
 # ------------------------------------------------------------------ comandos.json
 def carregar_comandos() -> dict:
     """{nome normalizado: especificação}. Arquivo ausente/quebrado = nenhum comando (nunca derruba o Jarvis)."""
-    try:
-        dados = json.loads(ARQ_COMANDOS.read_text("utf-8-sig"))
-    except Exception:  # noqa: BLE001
-        return {}
     saida: dict = {}
-    if isinstance(dados, dict):
-        for nome, spec in dados.items():
-            if isinstance(spec, dict) and spec.get("tipo") in ("abrir", "script") and c.norm(str(nome)):
-                saida[c.norm(str(nome))] = {**spec, "nome": str(nome)}
+    for arq, tipos in ((ARQ_ATALHOS, ("frases",)), (ARQ_COMANDOS, ("abrir", "script"))):   # o comandos.json (seu) vale mais
+        try:
+            dados = json.loads(arq.read_text("utf-8-sig"))
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(dados, dict):
+            for nome, spec in dados.items():
+                if isinstance(spec, dict) and spec.get("tipo") in tipos and c.norm(str(nome)):
+                    saida[c.norm(str(nome))] = {**spec, "nome": str(nome)}
     return saida
 
 
@@ -323,6 +464,8 @@ def executar_cadastrado(spec: dict, ctx: Contexto) -> str:
     nome = spec["nome"]
     if not c.guarda_jogo(ctx, f"executar {nome}"):
         return "Ok, não executei."
+    if spec["tipo"] == "frases":
+        return _executar_frases(spec, ctx)
     if spec["tipo"] == "abrir":
         alvo = str(spec.get("alvo") or "")
         if not alvo:
@@ -371,6 +514,8 @@ def _cadastrados(f: Fala, ctx: Contexto) -> str | None:
     cadastrados = carregar_comandos()
     alvo = re.sub(r"^(?:o |a )", "", m.group("n").strip())
     spec = cadastrados.get(alvo) or cadastrados.get(m.group("n").strip())
+    if spec and spec.get("tipo") == "frases" and not m.group("explicito") and re.match(r"^abr", t):
+        return None   # "abre gold" abre o programa; o atalho de voz roda pelo nome ou com "ativa/executa"
     if spec:
         return executar_cadastrado(spec, ctx)
     if m.group("explicito") and m.group("explicito").strip() in ("comando", "script", "atalho"):
@@ -508,4 +653,697 @@ def _arquivos(f: Fala, ctx: Contexto) -> str | None:
     return None
 
 
-HANDLERS: list[Callable] = [_abas, _atualizador, _steam, _selecao, _modo_agente, _sensibilidade, _cadastrados, _busca_na_tela, _arquivos]
+# ------------------------------------------------------------------ memória de fatos ("lembra que meu cliente usa o Gold")
+_SEGREDO = re.compile(r"\b(?:senha|senhas|password|token|cartao|cvv|cpf|chave secreta|chave privada|chave de api)\b")
+_DENTRO_DE_ATALHO = {"rodando": False}
+
+
+def _memoria(f: Fala, ctx: Contexto) -> str | None:
+    t = f.t
+    if len(t.split()) > 45:
+        return None
+    if re.match(r"^(?:o que (?:voce )?(?:sabe (?:sobre|de) mim|lembra(?: de mim| sobre mim)?|guardou)|"
+                r"quais (?:sao )?(?:as )?(?:coisas|informacoes|fatos) (?:que )?(?:voce )?(?:sabe|lembra|guardou)(?: sobre mim)?)$", t):
+        fatos = c.ler_memoria()
+        if not fatos:
+            return "Ainda não guardei nada sobre você."
+        return (f"Guardei {len(fatos)} coisa" + ("" if len(fatos) == 1 else "s") + ": " + "; ".join(fatos[-8:]) + ".")
+    if re.match(r"^esquec[ae]r? (?:tudo|a memoria|toda a memoria|tudo o que (?:eu )?(?:te )?(?:falei|disse|pedi))$", t):
+        if not c.ler_memoria():
+            return "Não há nada na memória."
+        if not c.confirmar(ctx, "Vou esquecer tudo o que você pediu para eu lembrar."):
+            return "Ok, não esqueci."
+        c.gravar_memoria([])
+        return "Pronto, esqueci tudo."
+    m = re.match(r"^(?:esquec[ae]r? que|(?:apag[ae]r?|remov[ae]r?|tir[ae]r?) (?:da|na) (?:sua )?memoria(?: que)?) (.+)$", t)
+    if m:
+        if _DENTRO_DE_ATALHO["rodando"]:
+            return "Isso eu não faço dentro de um atalho."
+        fatos = c.ler_memoria()
+        alvo = m.group(1)
+        normas = [c.norm(x) for x in fatos]
+        idx = next((i for i, x in enumerate(normas) if alvo in x or x in alvo), None)
+        if idx is None:
+            achado = difflib.get_close_matches(alvo, normas, n=1, cutoff=0.5)
+            idx = normas.index(achado[0]) if achado else None
+        if idx is None:
+            return "Não achei isso na memória."
+        removido = fatos.pop(idx)
+        c.gravar_memoria(fatos)
+        return f"Esqueci: {removido}."
+    m = (re.match(r"^(?:lembr[ae]|lembre se)(?: de)? que (.+)$", t) or re.match(r"^memoriz[ae]r?(?: que| isso)? (.+)$", t)
+         or re.match(r"^(?:guard[ae]r?|grav[ae]r?|anot[ae]r?|salv[ae]r?) na (?:sua )?memoria(?: que| isso)? (.+)$", t)
+         or re.match(r"^(?:saiba|fica(?:r)? sabendo|fique sabendo) que (.+)$", t))
+    if not m:
+        return None
+    # "lembra que eu falei 5 minutos atrás?" é pergunta sobre a conversa, não um fato novo
+    if f.tudo().rstrip().endswith("?") or re.match(r"^(?:eu|voce|a gente|nos) (?:falei|disse|te|ja|tinha|falamos|conversamos)\b", m.group(1)):
+        return None
+    if _DENTRO_DE_ATALHO["rodando"]:
+        return "Isso eu não faço dentro de um atalho."
+    return guardar_fato(f.original(m.start(1), m.end(1)).strip(" ,.;:!?"))
+
+
+def guardar_fato(fato: str) -> str:
+    if len(fato) < 3:
+        return "O que devo lembrar?"
+    if len(fato) > c.MAX_FATO:
+        return "Isso ficou longo demais para a memória. Diga em uma frase menor."
+    if _SEGREDO.search(c.norm(fato)):
+        return "Não guardo senhas nem dados sensíveis."
+    fatos = c.ler_memoria()
+    if any(c.norm(x) == c.norm(fato) for x in fatos):
+        return "Isso eu já sabia."
+    if len(fatos) >= c.MAX_FATOS:
+        return "A memória está cheia. Diga: esquece que, e o que não vale mais."
+    fatos.append(fato)
+    return f"Guardei: {fato}." if c.gravar_memoria(fatos) else "Não consegui gravar na memória."
+
+
+# ------------------------------------------------------------------ atalhos criados por voz ("quando eu disser X, faz Y")
+_VERBOS_PROIBIDOS_NO_NOME = re.compile(
+    r"^(?:abr|fech|toc|paus|aument|diminu|mut|minimiz|maximiz|lig|deslig|pesquis|procur|cri|anot|adicion|le |ler |leia|execut|roda|"
+    r"mostr|diga|fala|quanto|qual |que |quem|o que|como|volume|proxim|anterior|play|par[ae] |continu|lembr|esquec|apag|remov|traduz|"
+    r"resum|some|calcul|bloque|suspend|reinici|desligu|atualiz|limp|ativ|mud|troc|us[ae] |jarvis|hey)")
+
+
+def _salvar_atalhos(dados: dict) -> bool:
+    try:
+        ARQ_ATALHOS.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ARQ_ATALHOS.with_suffix(".tmp")
+        tmp.write_text(json.dumps(dados, ensure_ascii=False, indent=1), "utf-8")
+        os.replace(tmp, ARQ_ATALHOS)
+        return True
+    except OSError as exc:
+        c.log(f"Não consegui salvar os atalhos: {exc}")
+        return False
+
+
+def _ler_atalhos() -> dict:
+    try:
+        d = json.loads(ARQ_ATALHOS.read_text("utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+_VERBO_PROPRIO = re.compile(r"^(?:fech|minimiz|maximiz|toc|paus|aument|diminu|mut|execut|ativ|lig|deslig|pesquis|procur|busc|abr|inici)")
+
+
+def _dividir_passos(acao: str) -> list:
+    """"abre o gold e o chrome" -> ["abre o gold", "abre o chrome"]; "abre o gold e fecha o chrome" fica com os dois verbos.
+    "pesquisa gatos e cachorros" / "toca X e Y" NÃO se dividem: o "e" faz parte do pedido."""
+    if re.match(r"^(?:pesquis|procur|busc|toc|coloc|anot|escrev|diga|fal|lembr|calcul|quanto|quem|qual|o que)", acao):
+        return [acao]
+    partes = [p.strip() for p in re.split(r"\s+(?:e depois|e entao|e tambem|depois|entao|e)\s+", acao) if p.strip()]
+    if not partes:
+        return []
+    verbo = partes[0].split()[0]
+    saida = [partes[0]]
+    for p in partes[1:]:
+        primeira = p.split()[0]
+        if primeira in ("o", "a", "os", "as", "um", "uma") or (re.match(r"^(?:abr|inici)", verbo) and not _VERBO_PROPRIO.match(primeira)):
+            p = f"{verbo} {p}"
+        saida.append(p)
+    return saida
+
+
+def _chave_dos_atalhos() -> bytes:
+    """Chave local (criada na primeira vez) para assinar os atalhos criados POR VOZ."""
+    arq = c.PASTA / ".atalho-chave"
+    try:
+        return bytes.fromhex(arq.read_text("utf-8").strip())
+    except Exception:  # noqa: BLE001
+        chave = secrets.token_bytes(32)
+        try:
+            arq.parent.mkdir(parents=True, exist_ok=True)
+            arq.write_text(chave.hex(), "utf-8")
+        except OSError:
+            pass
+        return chave
+
+
+def _assinar(nome: str, frases: list) -> str:
+    return hmac.new(_chave_dos_atalhos(), json.dumps([nome, frases], ensure_ascii=False).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _executar_frases(spec: dict, ctx: Contexto) -> str:
+    nome = spec["nome"]
+    if _DENTRO_DE_ATALHO["rodando"]:
+        return "Um atalho dentro de outro eu não executo."
+    executar = GANCHO_AGENTE["executar"]
+    if executar is None:
+        return "Não consigo executar atalhos agora."
+    passos = [str(p) for p in (spec.get("frases") or []) if isinstance(p, str) and p.strip()][:5]
+    if not passos:
+        return f"O atalho {nome} está vazio."
+    sinal = str(spec.get("sinal") or "")
+    if not sinal or not hmac.compare_digest(sinal, _assinar(nome, list(spec.get("frases") or []))):
+        # não foi criado por voz aqui (ou foi mexido depois): só roda com o seu "sim"
+        if not c.confirmar(ctx, f"O atalho {nome} foi alterado fora do Jarvis e faria: {'; '.join(passos)}. Executo mesmo assim?"):
+            return "Ok, não executei."
+    falhas, respostas = [], []
+    _DENTRO_DE_ATALHO["rodando"] = True
+    try:
+        for p in passos:
+            try:
+                r = executar(p, ctx)
+            except Exception as exc:  # noqa: BLE001
+                c.log(f"atalho {nome!r}: o passo {p!r} falhou: {exc}")
+                r = None
+            if r is None or re.match(r"^(?:ok, )?n[aã]o\b", r.strip().lower()):
+                falhas.append(p)
+            elif r:
+                respostas.append(r)
+    finally:
+        _DENTRO_DE_ATALHO["rodando"] = False
+    if falhas:
+        return f"Fiz {len(passos) - len(falhas)} de {len(passos)} passos de {nome}. Não consegui: {'; '.join(falhas)}."
+    if len(passos) == 1 and respostas:
+        return respostas[0]
+    return f"Pronto, {nome}."
+
+
+def _atalhos_voz(f: Fala, ctx: Contexto) -> str | None:
+    t = f.t
+    if len(t.split()) > 40:
+        return None
+    if re.match(r"^(?:quais|que) (?:sao )?(?:os )?(?:meus )?(?:atalhos|apelidos)(?: de voz)?$|^lista(?:r)? (?:os )?(?:meus )?(?:atalhos|apelidos)$", t):
+        nomes = [v["nome"] for v in carregar_comandos().values() if v.get("tipo") == "frases"]
+        return ("Seus atalhos de voz: " + ", ".join(nomes) + ".") if nomes else "Você ainda não criou atalhos de voz."
+    m = re.match(r"^(?:esquec[ae]r?|apag[ae]r?|remov[ae]r?|delet[ae]r?|exclu[ia]r?|cancel[ae]r?) (?:o |a )?(?:atalho|apelido) (?:de |do |da )?(?P<n>.+)$", t)
+    if m:
+        if _DENTRO_DE_ATALHO["rodando"]:
+            return "Isso eu não faço dentro de um atalho."
+        dados = _ler_atalhos()
+        chave = next((k for k in dados if c.norm(k) == m.group("n")), None)
+        if chave is None:
+            return "Esse atalho não está entre os que criei por voz." if m.group("n") in carregar_comandos() else "Não achei esse atalho."
+        dados.pop(chave)
+        return f"Apaguei o atalho {chave}." if _salvar_atalhos(dados) else "Não consegui apagar o atalho."
+    m = (re.match(r"^(?:quando|se) eu (?:disser|falar|pedir|digo|falo|mandar) (?P<n>.+?) (?:voce )?"
+                  r"(?:(?:faz|faca|fazer|executa|execute|rode|roda|significa|quer dizer|e o mesmo que)(?: que)? |(?=abr[ae]r? ))(?P<a>.+)$", t)
+         or re.match(r"^(?:cri[ae]r?|faz|fazer|coloc[ae]r?|monta(?:r)?) (?:um |o )?(?:atalho|apelido)(?: chamado| de nome| com o nome)? "
+                     r"(?P<n>.+?) (?:para|pra|que)(?: voce)? (?P<a>.+)$", t))
+    if m:
+        if _DENTRO_DE_ATALHO["rodando"]:
+            return "Isso eu não faço dentro de um atalho."
+        nome = m.group("n").strip()
+        if not nome or len(nome.split()) > 4 or len(nome) < 2:
+            return "O nome do atalho precisa ter de uma a quatro palavras."
+        if _VERBOS_PROIBIDOS_NO_NOME.match(nome):
+            return "Esse nome se parece com um comando que eu já tenho. Escolha outro, como: modo trabalho."
+        passos = _dividir_passos(m.group("a").strip())
+        if not passos or len(passos) > 5 or any(len(p) > 80 for p in passos):
+            return "Um atalho aceita de um a cinco passos curtos."
+        existente = carregar_comandos().get(nome)
+        if existente:
+            return f"Já existe um atalho chamado {nome}." + (" Diga: esquece o atalho " + nome + ", e crie de novo." if existente.get("tipo") == "frases"
+                                                              else " Ele está no seu comandos.json.")
+        original = f.original(m.start("n"), m.end("n")).strip(" ,.;:!?").lower() or nome
+        if not c.confirmar(ctx, f"Quando você disser {original}, eu faço: {'; '.join(passos)}."):
+            return "Ok, não criei o atalho."
+        dados = _ler_atalhos()
+        dados[original] = {"tipo": "frases", "frases": passos, "sinal": _assinar(original, passos)}
+        return f"Pronto. Quando você disser {original}, eu faço isso." if _salvar_atalhos(dados) else "Não consegui salvar o atalho."
+    return None
+
+
+def atalho_por_nome(f: Fala, ctx: Contexto) -> str | None:
+    """Executa o atalho pelo nome sozinho ou por "ativa/executa/modo <nome>". Fica por ÚLTIMO na fila de comandos:
+    um atalho nunca toma o lugar de um comando que o Jarvis já tem (hora, clima, spotify...)."""
+    t = f.t
+    if len(t.split()) > 8:
+        return None
+    cadastrados = carregar_comandos()
+    if cadastrados:
+        sem_verbo = re.sub(r"^(?:ativ[ae]r?|execut[ae]r?|roda(?:r)?|faz|fazer|inici[ae]r?|chama(?:r)?)(?: (?:o|a|atalho))* ", "", t)
+        for cand in (t, sem_verbo, re.sub(r"^modo ", "", sem_verbo), re.sub(r"^(?:modo|atalho) ", "", t)):
+            spec = cadastrados.get(cand)
+            if spec and spec.get("tipo") == "frases":
+                return executar_cadastrado(spec, ctx)
+    return None
+
+
+# ------------------------------------------------------------------ o modelo da nuvem "ensina" o local: frase -> comando que DEU CERTO
+# Não treina pesos (isso não existe aqui): quando o modelo da nuvem (Gemini) entende uma frase que o local não entendia e o comando roda com
+# sucesso, o par frase -> comando fica guardado. Nas próximas vezes ele entra como EXEMPLO no pedido ao modelo local e, repetido 2 vezes,
+# vira atalho direto (sem modelo nenhum). Só comandos do catálogo permitido; máx. 80 pares.
+ARQ_EXEMPLOS = c.PASTA / "jarvis-exemplos.json"
+MAX_EXEMPLOS = 80
+
+
+def ler_exemplos() -> list:
+    try:
+        d = json.loads(ARQ_EXEMPLOS.read_text("utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return []
+    return [x for x in d if isinstance(x, dict) and isinstance(x.get("fala"), str) and isinstance(x.get("cmd"), str)] if isinstance(d, list) else []
+
+
+def registrar_exemplo(fala: str, cmd: str) -> bool:
+    """Guarda (ou reforça) fala -> comando. False se não vale guardar."""
+    import jarvis_ia
+
+    f_n, c_n = c.norm(fala), c.norm(cmd)
+    if (not f_n or not c_n or f_n == c_n or len(f_n.split()) > 14 or len(cmd) > 120 or not jarvis_ia.validar([cmd])[0]
+            or jarvis_ia._PEDE_CONFIRMACAO.match(c_n) or c._RE_DADO_SENSIVEL.search(f_n)):
+        return False   # (comando que pede confirmação, como "fecha X", nunca vira exemplo nem atalho; fala com dado sensível também não)   # igual ao comando (já funciona sem ajuda), longo demais ou fora do catálogo permitido
+    with _ARQ_LOCK:
+        lista = ler_exemplos()
+        for x in lista:
+            if c.norm(x["fala"]) == f_n:
+                x["cmd"], x["vezes"], x["ts"] = cmd, int(x.get("vezes", 1)) + (1 if c.norm(x["cmd"]) == c_n else 0), int(time.time())
+                break
+        else:
+            lista.append({"fala": fala.strip()[:140], "cmd": cmd.strip(), "vezes": 1, "ts": int(time.time())})
+        lista = sorted(lista, key=lambda x: x.get("ts", 0))[-MAX_EXEMPLOS:]
+        try:
+            ARQ_EXEMPLOS.parent.mkdir(parents=True, exist_ok=True)
+            tmp = ARQ_EXEMPLOS.with_suffix(".tmp")
+            tmp.write_text(json.dumps(lista, ensure_ascii=False, indent=1), "utf-8")
+            os.replace(tmp, ARQ_EXEMPLOS)
+        except OSError:
+            return False
+    return True
+
+
+def exemplo_exato(fala: str) -> str:
+    """Comando que a nuvem já traduziu 2 vezes para exatamente esta frase ("" se não há)."""
+    f_n = c.norm(fala)
+    for x in ler_exemplos():
+        if c.norm(x["fala"]) == f_n and int(x.get("vezes", 1)) >= 2:
+            return x["cmd"]
+    return ""
+
+
+def exemplos_prompt(fala: str, n: int = 5) -> str:
+    """Até n exemplos parecidos com a frase, para o modelo local (um por linha, no formato do prompt da IA)."""
+    f_n = c.norm(fala)
+    pares = sorted(((difflib.SequenceMatcher(None, f_n, c.norm(x["fala"])).ratio(), x) for x in ler_exemplos()), key=lambda p: -p[0])
+    boas = [x for r, x in pares if r >= 0.35][:n]
+    if not boas:
+        return ""
+    return "\nExemplos que o Gian já usou (frase -> comando):\n" + "\n".join(
+        f'{json.dumps(x["fala"], ensure_ascii=False)} -> {{"comandos": [{json.dumps(x["cmd"], ensure_ascii=False)}]}}' for x in boas) + "\n"
+
+
+# ------------------------------------------------------------------ aprender com o uso (sempre perguntando antes de gravar)
+ARQ_CORRECOES = c.PASTA / "jarvis-correcoes.json"   # {"kromi": "chrome"}: como o Whisper ouviu -> o que você quis dizer
+MAX_CORRECOES = 100
+_PENDENTE: dict = {"tipo": None, "dados": None, "ts": 0.0}
+ULTIMA_FALHA: dict = {"alvo": "", "ts": 0.0}
+_RECUSAS = {"n": 0}
+
+
+def ler_correcoes() -> dict:
+    try:
+        d = json.loads(ARQ_CORRECOES.read_text("utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(d, dict):
+        return {}
+    return {c.norm(str(k)): c.norm(str(v)) for k, v in d.items() if c.norm(str(k)) and c.norm(str(v))}
+
+
+def aplicar_correcao(alvo: str) -> str:
+    """"kromi" -> "chrome", se você já confirmou isso antes. Só troca o nome inteiro do alvo."""
+    return ler_correcoes().get(c.norm(alvo), alvo)
+
+
+def gravar_correcao(origem: str, destino: str) -> str | None:
+    """None = gravou; senão o motivo (falado)."""
+    origem, destino = c.norm(origem), c.norm(destino)
+    if not origem or not destino or origem == destino or len(origem.split()) > 3 or len(origem) > 30:
+        return "Não consegui guardar isso."
+    with _ARQ_LOCK:
+        dados = ler_correcoes()
+        if origem not in dados and len(dados) >= MAX_CORRECOES:
+            return "A lista de correções está cheia."
+        dados[origem] = destino
+        try:
+            ARQ_CORRECOES.parent.mkdir(parents=True, exist_ok=True)
+            tmp = ARQ_CORRECOES.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dados, ensure_ascii=False, indent=1), "utf-8")
+            os.replace(tmp, ARQ_CORRECOES)
+        except OSError as exc:
+            c.log(f"Não consegui salvar as correções: {exc}")
+            return "Não consegui gravar a correção."
+    return None
+
+
+def lembrar_falha(alvo: str) -> None:
+    ULTIMA_FALHA.update(alvo=c.norm(alvo), ts=time.time())
+
+
+def sugerir_correcao(pedido_que_deu_certo: str) -> str:
+    """Chamado quando um 'abre X' funcionou: se logo antes um 'abre Y' parecido falhou, pergunta se Y deve virar X.
+    Devolve o texto a juntar na resposta ("" = nada a perguntar)."""
+    falhou, ok = ULTIMA_FALHA["alvo"], c.norm(pedido_que_deu_certo)
+    recente = time.time() - ULTIMA_FALHA["ts"] <= 90
+    ULTIMA_FALHA.update(alvo="", ts=0.0)
+    if not (recente and falhou and ok and falhou != ok and 1 <= len(falhou.split()) <= 3):
+        return ""
+    if difflib.SequenceMatcher(None, falhou, ok).ratio() < 0.45:   # "kromi" x "chrome" sim; "kromi" x "spotify" não
+        return ""
+    with _ARQ_LOCK:
+        _PENDENTE.update(tipo="correcao", dados=(falhou, ok), ts=time.time())
+    return f" Quer que eu entenda {falhou} como {ok} daqui pra frente?"
+
+
+_SIM = re.compile(r"^(?:sim|pode|pode sim|claro|quero|isso|isso mesmo|guarda|grava|aprende|ok|certo|positivo)$")
+_NAO = re.compile(r"^(?:nao|nao precisa|deixa|deixa pra la|cancela|negativo|nao quero)$")
+
+
+def _aprendizado(f: Fala, ctx: Contexto) -> str | None:
+    """Resposta ("sim"/"não") a uma pergunta de aprendizado feita agora há pouco. Qualquer outra fala cancela a pergunta."""
+    with _ARQ_LOCK:   # ler e limpar a pergunta pendente é uma operação só (voz e agente podem chegar juntos)
+        tipo, dados, ts = _PENDENTE["tipo"], _PENDENTE["dados"], _PENDENTE["ts"]
+        if tipo is None:
+            return None
+        _PENDENTE.update(tipo=None, dados=None)
+        if time.time() - ts > 45:
+            return None
+        t = f.t
+        if _SIM.match(t):
+            if tipo == "correcao":
+                _RECUSAS["n"] = 0
+                return gravar_correcao(*dados) or f"Anotado. Daqui pra frente, {dados[0]} é {dados[1]}."
+            if tipo == "fato":
+                _RECUSAS["n"] = 0
+                return guardar_fato(dados)
+            if tipo == "base":   # a solução veio da internet: guarda na base do Jarvis (aprendido.md)
+                import jarvis_base
+
+                return jarvis_base.guardar_aprendido(*dados)
+        if _NAO.match(t):
+            _RECUSAS["n"] += 1
+            return "Ok, não guardei."
+        return None
+
+
+def _correcoes_voz(f: Fala, ctx: Contexto) -> str | None:
+    """"quais correções você aprendeu", "esquece a correção kromi", "esquece todas as correções"."""
+    t = f.t
+    if re.match(r"^(?:quais|que) (?:sao )?(?:as )?(?:correcoes|palavras)(?: que)?(?: voce)?(?: aprendeu| guardou)?$|^lista(?:r)? (?:as )?correcoes$", t):
+        d = ler_correcoes()
+        return ("Eu entendo assim: " + "; ".join(f"{k} é {v}" for k, v in list(d.items())[:10]) + ".") if d else "Ainda não aprendi nenhuma correção."
+    if re.match(r"^esquec[ae]r? (?:todas )?(?:as )?correcoes$", t):
+        if not ler_correcoes():
+            return "Não há correções guardadas."
+        if not c.confirmar(ctx, "Vou esquecer todas as correções que aprendi."):
+            return "Ok, não esqueci."
+        with _ARQ_LOCK:
+            try:
+                ARQ_CORRECOES.unlink(missing_ok=True)
+            except OSError:
+                return "Não consegui apagar as correções."
+        return "Pronto, esqueci todas as correções."
+    m = re.match(r"^esquec[ae]r? (?:a |o )?(?:correcao|palavra)(?: de| do| da)? (?P<n>.+)$", t)
+    if m:
+        with _ARQ_LOCK:
+            d = ler_correcoes()
+            if m.group("n") not in d:
+                return "Não achei essa correção."
+            d.pop(m.group("n"))
+            try:
+                tmp = ARQ_CORRECOES.with_suffix(".tmp")
+                tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), "utf-8")
+                os.replace(tmp, ARQ_CORRECOES)
+            except OSError:
+                return "Não consegui apagar a correção."
+        return f"Esqueci: {m.group('n')}."
+    return None
+
+
+# estreito de propósito (revisão do Tester): só assuntos que valem guardar; "eu tenho uma prova amanhã" ou "minha mãe usa o notebook" seguem para o modelo
+_FATO_SOBRE_MIM = [
+    r"^(?:meu|minha) (?:navegador|editor|cliente|chefe|empresa|time|equipe|computador|pc|placa de video|projeto|banco|servidor|sistema|erp|"
+    r"email|site|telefone|celular|cargo|horario|sobrenome|apelido)(?: [a-z]+){0,3} (?:e|eh|usa|se chama|chama se|fica) .{2,}$",
+    r"^eu (?:moro|trabalho com|trabalho na|trabalho no|trabalho como|uso o|uso a|prefiro|estudo) .{2,}$",
+]
+_NAO_E_FATO = re.compile(r"\b(?:me|ajuda|ajude|como|porque|pq|mas|quanto|qual|quando|quem|onde|jarvis|lembra|esquece|timer|alarme)\b")
+
+
+def _fato_sobre_mim(f: Fala, ctx: Contexto) -> str | None:
+    """Você conta algo sobre você e nenhum comando entendeu: pergunta se guarda na memória (em vez de ir para o modelo)."""
+    t = f.t
+    n = len(t.split())
+    if not (4 <= n <= 22) or f.tudo().rstrip().endswith("?") or _NAO_E_FATO.search(t) or _RECUSAS["n"] >= 2:
+        return None
+    if _DENTRO_DE_ATALHO["rodando"] or not any(re.match(p, t) for p in _FATO_SOBRE_MIM):
+        return None
+    fato = f.tudo().strip(" ,.;:!?")
+    if not fato or _SEGREDO.search(c.norm(fato)) or any(c.norm(x) == c.norm(fato) for x in c.ler_memoria()):
+        return None
+    with _ARQ_LOCK:
+        _PENDENTE.update(tipo="fato", dados=fato, ts=time.time())
+    return f"Entendi. Quer que eu guarde na memória: {fato}?"
+
+
+_ARQ_LOCK = threading.RLock()
+
+
+def _com_trava(funcao: Callable) -> Callable:
+    """Ler-mudar-gravar de memória/atalhos: duas falas seguidas (voz e agente) não perdem dados uma da outra."""
+    def envolvida(f: Fala, ctx: Contexto) -> str | None:
+        with _ARQ_LOCK:
+            return funcao(f, ctx)
+    envolvida.__name__ = funcao.__name__
+    return envolvida
+
+
+_memoria_travada = _com_trava(_memoria)
+_atalhos_voz_travada = _com_trava(_atalhos_voz)
+
+# ------------------------------------------------------------------ "continua lendo" (texto longo lido em partes)
+_RE_LER_MAIS = re.compile(r"\b(?:le|ler|lendo|leia|leitura|texto|parte|resto|conteudo|voz alta)\b")
+
+
+def _continuar_leitura(f: Fala, ctx: Contexto) -> str | None:
+    """"Continua lendo o texto": próxima parte do último texto longo. "continua a música" segue como antes."""
+    t = f.t
+    if len(t.split()) > 10:
+        return None
+    m = re.match(r"^(?:(?:pode|vai|so|favor) )?(?:continu\w+|segu\w+|prossig\w+|mais)\b(?P<r>.*)$", t) \
+        or re.match(r"^(?:le |leia )?(?:a |o )?(?P<r>proxima parte|resto|mais um pouco|o que falta)$", t)
+    if not m:
+        return None
+    resto = m.group("r")
+    if not (_RE_LER_MAIS.search(resto) or "proxima parte" in t or t.startswith(("le ", "leia "))):
+        return None
+    if re.search(r"\b(?:musica|video|spotify|youtube|tocar|toca)\b", resto):
+        return None
+    proxima = c.continuar_leitura()
+    if proxima is not None:
+        return proxima
+    if re.search(r"\b(?:le|ler|lendo|leia|leitura|voz alta)\b", t):
+        return "Não tenho um texto para continuar lendo. Selecione o trecho e peça: lê o que está selecionado."
+    return None   # "continua escrevendo o texto do email" etc. seguem para os outros comandos
+
+
+# ------------------------------------------------------------------ calendário: dia da semana, feriados, "quantos dias faltam"
+_MES_NUM = {"janeiro": 1, "fevereiro": 2, "marco": 3, "abril": 4, "maio": 5, "junho": 6, "julho": 7,
+            "agosto": 8, "setembro": 9, "outubro": 10, "novembro": 11, "dezembro": 12}
+_RE_MES = "|".join(_MES_NUM)
+# (padrão na frase normalizada, nome falado): para "quando é o natal", "quantos dias faltam para o carnaval"
+_DATAS_NOMEADAS = [
+    (r"natal", "o Natal"), (r"ano novo|confraternizacao|reveillon", "o Ano Novo"),
+    (r"sexta[ -]?feira santa|sexta santa", "a Sexta-feira Santa"), (r"tiradentes", "o Dia de Tiradentes"),
+    (r"dia do trabalh\w+", "o Dia do Trabalho"), (r"independencia", "a Independência do Brasil"),
+    (r"aparecida|nossa senhora", "o dia de Nossa Senhora Aparecida"), (r"finados", "o Dia de Finados"),
+    (r"proclamacao", "a Proclamação da República"), (r"consciencia negra", "o Dia da Consciência Negra"),
+    (r"carnaval", "o Carnaval"), (r"corpus christi", "o Corpus Christi"), (r"pascoa", "a Páscoa"),
+    (r"dia das maes|dia da mae", "o Dia das Mães"), (r"dia dos pais|dia do pai", "o Dia dos Pais"),
+    (r"dia dos namorados", "o Dia dos Namorados"), (r"dia das criancas|dia da crianca", "o Dia das Crianças"),
+]
+
+
+def _hoje() -> dt.date:
+    return dt.date.today()
+
+
+def _pascoa(ano: int) -> dt.date:
+    a, b, cc = ano % 19, ano // 100, ano % 100
+    d, e, g = b // 4, b % 4, (b - (b + 8) // 25 + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = cc // 4, cc % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    mes, dia = divmod(h + l - 7 * m + 114, 31)
+    return dt.date(ano, mes, dia + 1)
+
+
+def _enesimo_domingo(ano: int, mes: int, n: int) -> dt.date:
+    d = dt.date(ano, mes, 1)
+    d += dt.timedelta(days=(6 - d.weekday()) % 7)
+    return d + dt.timedelta(weeks=n - 1)
+
+
+def datas_do_ano(ano: int) -> list[tuple[dt.date, str, str]]:
+    """(data, nome falado, tipo) do ano. Tipo: "feriado" nacional, "facultativo" (ponto facultativo) ou "data" comemorativa."""
+    p = _pascoa(ano)
+    datas = [
+        (dt.date(ano, 1, 1), "o Ano Novo", "feriado"), (dt.date(ano, 4, 21), "o Dia de Tiradentes", "feriado"),
+        (dt.date(ano, 5, 1), "o Dia do Trabalho", "feriado"), (dt.date(ano, 9, 7), "a Independência do Brasil", "feriado"),
+        (dt.date(ano, 10, 12), "o dia de Nossa Senhora Aparecida", "feriado"), (dt.date(ano, 11, 2), "o Dia de Finados", "feriado"),
+        (dt.date(ano, 11, 15), "a Proclamação da República", "feriado"), (dt.date(ano, 11, 20), "o Dia da Consciência Negra", "feriado"),
+        (dt.date(ano, 12, 25), "o Natal", "feriado"),
+        (p - dt.timedelta(days=2), "a Sexta-feira Santa", "feriado"),
+        (p - dt.timedelta(days=47), "o Carnaval", "facultativo"), (p + dt.timedelta(days=60), "o Corpus Christi", "facultativo"),
+        (p, "a Páscoa", "data"), (dt.date(ano, 6, 12), "o Dia dos Namorados", "data"),
+        (_enesimo_domingo(ano, 5, 2), "o Dia das Mães", "data"), (_enesimo_domingo(ano, 8, 2), "o Dia dos Pais", "data"),
+        (dt.date(ano, 10, 12), "o Dia das Crianças", "data"),
+    ]
+    return sorted(datas, key=lambda x: x[0])
+
+
+def _inicial(txt: str) -> str:
+    return txt[:1].upper() + txt[1:]
+
+
+def _quando(d: dt.date, hoje: dt.date, distancia: bool = True) -> str:
+    n = (d - hoje).days
+    sem = f"{c.DIAS[d.weekday()]}, {d.day} de {c.MESES[d.month - 1]}" + (f" de {d.year}" if d.year != hoje.year else "")
+    if n == 0:
+        return f"hoje, {sem}"
+    if n == 1:
+        return f"amanhã, {sem}"
+    if n > 1:
+        return f"{sem}, daqui a {n} dias" if distancia else sem
+    return f"{sem}, há {-n} dias"
+
+
+def _proxima_data(frase: str, hoje: dt.date) -> tuple[dt.date, str] | None:
+    chave = next((nome for pad, nome in _DATAS_NOMEADAS if re.search(rf"\b(?:{pad})\b", frase)), None)
+    if chave is None:
+        return None
+    for ano in (hoje.year, hoje.year + 1):
+        for d, nome, _tipo in datas_do_ano(ano):
+            if nome == chave and d >= hoje:
+                return d, nome
+    return None
+
+
+def _calendario(f: Fala, ctx: Contexto) -> str | None:
+    """Respostas exatas, sem modelo nem internet: dia da semana de uma data, próximo feriado, quantos dias faltam."""
+    t = f.t
+    if len(t.split()) > 14:
+        return None
+    hoje = _hoje()
+    # 1) "15 de novembro cai em que dia da semana", "quantos dias faltam para 25 de dezembro"
+    m = re.search(rf"\b(?P<d>\d{{1,2}}) de (?P<m>{_RE_MES})(?: de (?P<a>\d{{4}}))?\b", t)
+    if m and re.search(r"\b(?:dia da semana|que dia|qual dia|cai|caiu|cair|foi|sera|quantos dias|quanto falta|falta)\b", t) \
+            and re.match(r"^(?:\d|que|qual|em que|quando|quantos|quanto|falta|me diz|me fala|diz|fala)", t):
+        mes, dia = _MES_NUM[m.group("m")], int(m.group("d"))
+        ano = int(m.group("a")) if m.group("a") else hoje.year
+        if (mes, dia) == (2, 29) and not m.group("a"):   # sem ano: o próximo 29 de fevereiro
+            while not (ano % 4 == 0 and (ano % 100 != 0 or ano % 400 == 0)) or dt.date(ano, 2, 28) < hoje:
+                ano += 1
+        try:
+            d = dt.date(ano, mes, dia)
+        except ValueError:
+            return f"Essa data não existe: {dia} de {m.group('m')}."
+        if not m.group("a") and d < hoje and not re.search(r"\b(?:caiu|foi)\b", t):
+            d = dt.date(ano + 1, mes, dia)
+        if re.search(r"\b(?:quantos dias|quanto falta|falta)\b", t):
+            return f"Faltam {(d - hoje).days} dias: {_quando(d, hoje, False)}." if d > hoje else f"{_inicial(_quando(d, hoje))}."
+        verbo = "caiu" if d < hoje else "cai"
+        return f"{dia} de {c.MESES[mes - 1]} de {d.year} {verbo} {'num' if d.weekday() >= 5 else 'numa'} {c.DIAS[d.weekday()]}."
+    # 1b) só o dia, sem mês: "qual é o feriado do dia 15", "dia 20 é feriado?", "dia 25 cai em que dia da semana"
+    m = re.match(r"^(?:qual (?:e )?)?(?:o )?feriado (?:d[oae]|no|em) dia (?P<d>\d{1,2})$|^(?:o )?dia (?P<d2>\d{1,2}) (?:e|eh|vai ser|sera) feriado$|"
+                 r"^(?:o )?dia (?P<d3>\d{1,2}) (?:cai|vai cair|e|eh|sera|vai ser) (?:em )?(?:que|qual) dia(?: da semana)?$|"
+                 r"^(?:que|qual) dia da semana (?:e|eh|sera|cai) (?:o )?dia (?P<d4>\d{1,2})$", t)
+    if m:
+        dia = int(next(g for g in m.groups() if g))
+        if not 1 <= dia <= 31:
+            return None
+        d = None
+        ano, mes = hoje.year, hoje.month
+        for _ in range(14):   # este mês se o dia ainda não passou, senão o próximo que tiver esse dia
+            try:
+                cand = dt.date(ano, mes, dia)
+            except ValueError:
+                cand = None
+            if cand is not None and cand >= hoje:
+                d = cand
+                break
+            ano, mes = (ano + 1, 1) if mes == 12 else (ano, mes + 1)
+        if d is None:
+            return None
+        sem = f"{c.DIAS[d.weekday()]}, {d.day} de {c.MESES[d.month - 1]}"
+        achada = next((x for x in datas_do_ano(d.year) if x[0] == d), None)
+        if m.group("d3") or m.group("d4"):
+            return f"Dia {dia} cai em {sem}."
+        if achada and achada[2] == "feriado":
+            return f"Dia {dia} é feriado nacional: {achada[1]}, {sem}."
+        if achada and achada[2] == "facultativo":
+            return f"Dia {dia} é {achada[1]}, ponto facultativo, {sem}."
+        if achada:
+            return f"Dia {dia} é {achada[1]}, mas não é feriado: {sem}."
+        return f"Dia {dia} cai em {sem} e não é feriado nacional."
+    # 2) próximo feriado
+    if re.search(r"\bproximos? feriados?\b|\bque feriado (?:vem|e agora|tem agora)\b", t) and not re.search(r"\b(?:depois|apos)\b", t):
+        lista = [x for ano in (hoje.year, hoje.year + 1) for x in datas_do_ano(ano) if x[2] == "feriado" and x[0] >= hoje]
+        if len(lista) < 2:
+            return None
+        a, b = lista[0], lista[1]
+        return f"O próximo feriado nacional é {a[1]}: {_quando(a[0], hoje)}. Depois vem {b[1]}, {_quando(b[0], hoje)}."
+    # 3) data nomeada: "quando é o natal", "quantos dias faltam para o carnaval"
+    if re.match(r"^(?:quando (?:e|eh|sera|cai|vai ser)|que dia (?:e|cai|vai ser|sera|vai cair)|em que dia (?:cai|vai cair|e|sera)|"
+                r"qual (?:e )?(?:o )?dia (?:d\w+|que cai)|quantos dias (?:faltam|falta|para)|quanto falta|falta quanto|quanto tempo (?:falta|para))\b", t):
+        achou = _proxima_data(t, hoje)
+        if achou:
+            d, nome = achou
+            if re.search(r"\b(?:quantos dias|quanto falta|falta|quanto tempo)\b", t):
+                return f"Faltam {(d - hoje).days} dias para {nome}: {_quando(d, hoje, False)}." if d > hoje else f"{_inicial(nome)} é hoje."
+            return f"{_inicial(nome)} é {_quando(d, hoje)}."
+    return None
+
+
+# ------------------------------------------------------------------ vozes extras do Chatterbox ("usa a voz clara", "quais vozes você tem")
+def _vozes_extras(f: Fala, ctx: Contexto) -> str | None:
+    """Com o motor Chatterbox ligado, cada .wav em chatterbox\\vozes_ref é uma voz. Dora/Alex/Santa seguem no comando de sempre."""
+    t = f.t
+    lista = re.match(r"^(?:quais|que|lista\w*|mostr\w+|fal[ae]|diz|diga)(?: (?:as|de|suas|quais|todas))* vozes(?: (?:voce )?(?:tem|existem|ha|disponiveis|tem disponiveis))?$", t)
+    troca = re.match(r"^(?:mud[ae]r?|troc[ae]r?|alter[ae]r?|us[ae]r?|coloc[ae]r?|bot[ae]r?|quero)(?: (?:a|de|para|pra|minha|sua|na|com))* voz(?: (?:de|do|da|para|pra))?(?: (?:a|o))? (?P<n>[a-z0-9 ]{1,30})$", t) \
+        or re.match(r"^voz (?P<n>[a-z0-9 ]{1,30})$", t)
+    sorteio = re.match(r"^(?:mud[ae]r?|troc[ae]r?) de voz$|^voz aleatoria$|^(?:usa|use|coloca) uma voz aleatoria$", t)
+    if not (lista or troca or sorteio):
+        return None
+    try:
+        from vozes import config_voz, voz_chatterbox as vc
+    except ImportError:
+        return None
+    if not vc.ativado():
+        return None
+    ligadas = {str(v) for v in (config_voz.carregar().get("chatterbox_vozes") or {}).values()}
+    extras = [v for v in vc.vozes_disponiveis() if v not in ligadas]
+    bonito = lambda v: v.replace("_", " ")   # noqa: E731
+    if lista:
+        mais = f" E também: {', '.join(bonito(v) for v in extras)}." if extras else ""
+        return f"Tenho a Dora, o Alex e o Santa.{mais}"
+    if sorteio:
+        import random
+
+        atual = vc.voz_atual()
+        opcoes = [("kokoro", k) for k, d_ in config_voz.VOZES.items() if d_[0] not in config_voz.MISTURAS] + [("extra", v) for v in extras]   # misturas só no Kokoro
+        opcoes = [o for o in opcoes if not (o[0] == "extra" and o[1] == atual)] or opcoes
+        tipo, escolhida = random.choice(opcoes)
+        if tipo == "kokoro":
+            cfg = config_voz.trocar_voz(escolhida) or config_voz.carregar()
+            config_voz.salvar({"voz_chatterbox": ""})
+            return f"Pronto, agora estou falando com a voz {config_voz.nome_da_voz(cfg['voz'])}."
+        vc.escolher_voz(escolhida)
+        return f"Pronto, agora estou falando com a voz {bonito(escolhida)}."
+    arquivo = vc.achar_voz_extra(troca.group("n"))
+    if arquivo is None:
+        return None   # nome que não é voz nenhuma: segue para os outros comandos
+    vc.escolher_voz(arquivo)
+    return f"Pronto, agora estou falando com a voz {bonito(arquivo)}."
+
+
+HANDLERS_PRIMEIROS: list[Callable] = [_aprendizado, _continuar_leitura]   # o "sim/não" a uma pergunta de aprendizado vem antes de qualquer outro comando
+HANDLERS: list[Callable] = [_correcoes_voz, _abas, _atualizador, _steam, _selecao, _conta_passo_a_passo, _modo_agente, _sensibilidade, _atalhos_voz_travada, _memoria_travada,
+                            _cadastrados, _busca_na_tela, _arquivos, _calendario, _vozes_extras]
+HANDLERS_FINAIS: list[Callable] = [atalho_por_nome, _fato_sobre_mim]   # entram DEPOIS de todos os comandos (ver jarvis_comandos.py)

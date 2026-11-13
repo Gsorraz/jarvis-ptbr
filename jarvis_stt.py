@@ -17,6 +17,7 @@ import gc
 import io
 import os
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -98,7 +99,7 @@ class Transcritor:
     def __init__(self, *, prompt: str, modelo: str = "large-v3-turbo", modelo_cpu: str = "small",
                  device: str = "auto", fabrica: Callable | None = None, cuda_ok: Callable | None = None,
                  jogo_aberto: Callable | None = None, arquivo_log: Path | str | None = None,
-                 info: Callable[[str], None] = print) -> None:
+                 info: Callable[[str], None] = print, jogo_gpu: bool = False) -> None:
         self.prompt = prompt
         self.nome_gpu, self.nome_cpu = modelo, modelo_cpu
         self.device_pedido = (device or "auto").lower()
@@ -110,10 +111,13 @@ class Transcritor:
         self.modelo = None
         self.device = None          # "cuda" ou "cpu" (onde está carregado agora)
         self.descricao = "não carregado"
+        self.jogo_gpu = bool(jogo_gpu)   # com jogo aberto: modelo PEQUENO na GPU (~0,5 GB) em vez de ir para a CPU (lenta e disputa o processador com o jogo)
+        self._leve_na_gpu = False   # está com o modelo pequeno na GPU por causa de um jogo?
         self.quer_gpu = False       # ficou na CPU só por causa de um jogo? então volta depois
         self._ultima_troca = 0.0
         self._falhas_volta = 0      # tentativas de voltar para a GPU que não deram certo
         self.max_log_bytes = 1_000_000  # o log gira (vira .1) ao passar disso
+        self._trava = threading.RLock()  # transcrever e trocar de modelo nunca ao mesmo tempo (RLock: transcrever chama carregar/_acompanhar_jogo)
 
     # ---- carregar
     def _tentar(self, nome: str, device: str, compute: str) -> bool:
@@ -133,12 +137,24 @@ class Transcritor:
         self.info(f"STT pronto: {self.descricao} em {time.time() - inicio:.1f}s.")
         return True
 
+    def _computes(self) -> tuple:
+        """large-v3 completo: int8_float16 primeiro (cabe na VRAM do turbo em float16, ~1,7 GB); o turbo segue com float16."""
+        if "large-v3" in self.nome_gpu and "turbo" not in self.nome_gpu:
+            return ("int8_float16", "float16")
+        return ("float16", "int8_float16")
+
     def carregar(self) -> str:
         """Escolhe e carrega o modelo. Devolve a descrição (ex.: 'large-v3-turbo (cuda, float16)')."""
         quer_cpu = self.device_pedido == "cpu"
         jogo = self._jogo_aberto()
+        if jogo and self.jogo_gpu and self.device_pedido == "auto" and self._cuda_ok():
+            for compute in ("int8_float16", "float16"):
+                if self._tentar(self.nome_cpu, "cuda", compute):
+                    self._leve_na_gpu = True
+                    self.info(f"STT: {jogo} está aberto; uso o {self.nome_cpu} na GPU (~0,5 GB): mais rápido que na CPU e sem disputar o processador com o jogo.")
+                    return self.descricao
         if not quer_cpu and (self.device_pedido == "cuda" or not jogo) and self._cuda_ok():
-            for compute in ("float16", "int8_float16"):
+            for compute in self._computes():
                 if self._tentar(self.nome_gpu, "cuda", compute):
                     return self.descricao
         elif not quer_cpu and jogo and self._cuda_ok():
@@ -170,9 +186,43 @@ class Transcritor:
             return
         jogo = self._jogo_aberto()
         agora = time.time()
+        if self._leve_na_gpu:   # está com o modelo pequeno na GPU por causa do jogo: volta ao grande quando o jogo fechar
+            if not jogo and agora - self._ultima_troca > 30:
+                self._ultima_troca = agora
+                if self._cuda_ok():
+                    anterior = (self.modelo, self.device, self.descricao)
+                    self.modelo = None
+                    for compute in self._computes():
+                        if self._tentar(self.nome_gpu, "cuda", compute):
+                            self._leve_na_gpu = False
+                            self._falhas_volta = 0
+                            try:   # libera de verdade a VRAM do modelo pequeno (não depende do coletor de lixo)
+                                if anterior[0] is not None and hasattr(getattr(anterior[0], "model", None), "unload_model"):
+                                    anterior[0].model.unload_model()
+                            except Exception as exc:  # noqa: BLE001
+                                self.info(f"STT: não consegui descarregar o modelo pequeno ({exc}).")
+                            self.info("STT: jogo fechou; voltei para o modelo grande na GPU.")
+                            return
+                    self.modelo, self.device, self.descricao = anterior   # não deu: segue com o pequeno
+                    self._falhas_volta += 1
+                    if self._falhas_volta >= 2:
+                        self._leve_na_gpu = False
+                        self.info("STT: não consegui voltar ao modelo grande; fico com o pequeno até reiniciar o Jarvis.")
+            return
         if jogo and self.device == "cuda":
-            self.info(f"STT: {jogo} abriu; saindo da GPU para a CPU ({self.nome_cpu}).")
-            self._descarregar()
+            if self.jogo_gpu and self._cuda_ok():
+                self.info(f"STT: {jogo} abriu; troco para o {self.nome_cpu} na GPU (~0,5 GB) em vez do modelo grande.")
+                self._descarregar()
+                self._falhas_volta = 0
+                self._ultima_troca = agora
+                for compute in ("int8_float16", "float16"):
+                    if self._tentar(self.nome_cpu, "cuda", compute):
+                        self._leve_na_gpu = True
+                        return
+                self.info(f"STT: {self.nome_cpu} não coube na GPU; vou para a CPU.")
+            else:
+                self.info(f"STT: {jogo} abriu; saindo da GPU para a CPU ({self.nome_cpu}).")
+                self._descarregar()
             self.quer_gpu = True
             self._falhas_volta = 0
             self._ultima_troca = agora
@@ -183,7 +233,7 @@ class Transcritor:
             if self._cuda_ok():
                 anterior = (self.modelo, self.device, self.descricao)
                 self.modelo = None
-                for compute in ("float16", "int8_float16"):
+                for compute in self._computes():
                     if self._tentar(self.nome_gpu, "cuda", compute):
                         self.quer_gpu = False
                         self.info("STT: jogo fechou; voltei para a GPU.")
@@ -201,18 +251,30 @@ class Transcritor:
         """registrar=False: não escreve no jarvis_log.txt (a escuta por voz transcreve falas que NÃO são para o Jarvis).
         vad=False: sem o filtro de voz do Whisper (a escuta por voz já cortou a fala por energia, e o filtro dele apagava
         um "Jarvis" curto e baixo). prompt: dica de vocabulário só desta chamada (padrão: a do Transcritor)."""
-        if self.modelo is None:
-            self.carregar()
-        self._acompanhar_jogo()
-        audio = para_float32_16k_mono(wav)
-        inicio = time.time()
-        segs, _ = self.modelo.transcribe(
-            audio, language="pt", beam_size=5, vad_filter=vad,
-            initial_prompt=self.prompt if prompt is None else prompt, condition_on_previous_text=False)
-        texto = "".join(s.text for s in segs).strip()
+        with self._trava:   # o vigia do jogo pode trocar de modelo em outra thread: nunca no meio de uma transcrição
+            if self.modelo is None:
+                self.carregar()
+            self._acompanhar_jogo()
+            audio = para_float32_16k_mono(wav)
+            inicio = time.time()
+            segs, _ = self.modelo.transcribe(
+                audio, language="pt", beam_size=5, vad_filter=vad,
+                initial_prompt=self.prompt if prompt is None else prompt, condition_on_previous_text=False)
+            texto = "".join(s.text for s in segs).strip()
         if registrar:
             self.registrar(texto, time.time() - inicio)
         return texto
+
+    def acompanhar_jogo(self, forcar: bool = False) -> None:
+        """Troca o modelo (grande <-> pequeno/CPU) AGORA, sem esperar a próxima fala. Chamado por uma thread de vigia e pelo "modo jogo".
+        Sem isto o Whisper grande (~1,9 GB de VRAM) ficava na placa até alguém falar e o jogo perdia esse espaço (11/11).
+        forcar=True ignora a espera de 30 s para voltar ao modelo grande (o Gian pediu "modo normal")."""
+        with self._trava:
+            if self.modelo is None:
+                return
+            if forcar:
+                self._ultima_troca = 0.0
+            self._acompanhar_jogo()
 
     def registrar(self, texto: str, segundos: float) -> None:
         """jarvis_log.txt: data/hora, tempo, modelo e o texto, para comparar antes e depois."""

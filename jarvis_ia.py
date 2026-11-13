@@ -73,7 +73,14 @@ Lembretes e notas:
 Área de transferência:
 - lê o que eu copiei | resume o que eu copiei | traduz o que eu copiei para <idioma>
 - traduz o que está selecionado para <idioma> | lê o que está selecionado | resume o que está selecionado
+- lembra que <fato sobre o Gian> | o que você sabe sobre mim | esquece que <fato> | esquece tudo
+- quando eu disser <nome> faz <comando> e <comando> (cria um atalho de voz) | <nome do atalho> | quais são meus atalhos | esquece o atalho <nome>
 - soma os valores selecionados | média dos valores selecionados | maior valor selecionado
+- <comando> em <tempo> / <comando> às <hora> (agenda; ex.: abre o chrome às 8h | fecha o spotify em 20 minutos | pausa a música daqui a 10 minutos)
+- me mostra o script | me mostra a tabela (abre uma janela escura para copiar o que o Jarvis acabou de explicar da base)
+- modo jogo (libera a placa de vídeo para jogar) | modo normal (volta ao normal)
+- o que é o erro <código ou texto> | o que é o erro selecionado | como resolvo o erro <texto> | procura na base <assunto> (base de erros do Manager Gold)
+- soma (começa a conta passo a passo: ele pede cada valor, o Gian seleciona e diz "esse", "total" encerra) | média | multiplica | subtrai
 - procura no youtube <assunto> | pesquisa <assunto> e mostra na tela (abre a página de resultados)
 - cria um arquivo chamado <nome> com o texto <texto> | adiciona ao arquivo <nome> <texto> | lê o arquivo <nome> | quais são os arquivos do jarvis
 - executa o comando <nome cadastrado em comandos.json> | quais são os comandos cadastrados
@@ -113,12 +120,14 @@ EXEMPLOS:
 
 # segunda camada de segurança: só estes começos de comando são aceitos (o modelo errar não abre brecha)
 _PERMITIDOS = re.compile(
-    r"^(?:abre|fecha|minimiza|maximiza|restaura|alterna|mostra a area|tira um print|tela cheia|sai da tela cheia|"
+    r"^(?:soma|some|media dos|maior valor|menor valor|calcula|procura no youtube|busca videos|le o arquivo|"
+    r"o que e o erro|como resolvo o erro|procura na base|"   # base de erros do Manager Gold (só leitura)   # soma/média do selecionado, YouTube, arquivo (só leitura)
+    r"abre|fecha|minimiza|maximiza|restaura|alterna|mostra a area|tira um print|tela cheia|sai da tela cheia|"
     r"proximo video|video anterior|pausa|liga a legenda|continua|proxima musica|musica anterior|que musica|toca|"
     r"aumenta|abaixa|volume em|muta|volta o som|que horas|que dia|como esta|vai chover|o que esta pesando|quanto espaco|"
     r"pesquisa|quanto e|converte|me lembra|timer|quais sao|anota|adiciona|o que tem|le o que|resume o que|traduz o que|"
     r"inicia um pomodoro|bloqueia a tela|proxima aba|aba anterior|reabre a aba|verifica os arquivos|"
-    r"executa o comando|usa o modo|quais discos|atualiza minhas pastas)\b")
+    r"executa o comando|usa o modo|quais discos|atualiza minhas pastas|modo jogo|modo normal)\b")
 _PROIBIDOS = re.compile(r"\b(?:desliga\w*|reinicia\w*|suspende\w*|hiberna\w*|lixeira|temporarios|formata\w*|apaga\w*|"
                         r"digita\w*|escreve\w*|cola\w*|enter)\b")
 # comandos que o modelo gerou e que fecham/bloqueiam algo: confirmo por voz antes
@@ -172,6 +181,14 @@ def validar(comandos: list[str]) -> tuple[list[str], list[str]]:
     return aceitos, recusados
 
 
+def _exemplos(texto: str) -> str:
+    """Exemplos de frases que a nuvem já traduziu para o Gian (jarvis_extras.exemplos_prompt). Vazio se não houver."""
+    try:
+        return cmds.jarvis_extras.exemplos_prompt(texto)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def interpretar_com_ia(texto: str, ctx: "cmds.Contexto", executar: Callable[[str], str | None],
                        avisar: Callable[[str], None] = print) -> str | None:
     """Devolve o que falar ("" = nada) ou None se não era um pedido que eu consiga traduzir
@@ -181,7 +198,7 @@ def interpretar_com_ia(texto: str, ctx: "cmds.Contexto", executar: Callable[[str
     if time.time() < _estado["desligada_ate"]:
         return None  # Ollama travou há pouco: segue sem a IA por alguns minutos
     try:
-        resposta = com_limite(lambda: ctx.llm(PROMPT, f'"{texto.strip()}" ->', True, temperatura=0.0, max_tokens=220),
+        resposta = com_limite(lambda: ctx.llm(PROMPT + _exemplos(texto), f'"{texto.strip()}" ->', True, temperatura=0.0, max_tokens=220),
                               TIMEOUT_IA)
         _estado["estouros"] = 0
     except TimeoutError as exc:

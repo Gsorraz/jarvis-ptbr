@@ -132,12 +132,69 @@ def envelope_amostras(dados, taxa: int, passo: float = PASSO_ENV) -> list:
 
 
 # jogos competitivos: com um deles aberto o Jarvis não mexe em janelas sem perguntar
-JOGOS_PROTEGIDOS = {"helldivers2", "rainbowsix", "rainbowsix_vulkan", "rainbowsix_dx11", "rainbowsixgame"}
+JOGOS_PROTEGIDOS = {"helldivers2", "rainbowsix", "rainbowsix_vulkan", "rainbowsix_dx11", "rainbowsixgame",
+                    "cyberpunk2077"}   # 09/11: sem ele na lista o Jarvis segurava ~11 GB da placa de 12 GB e o Gian tinha de fechá-lo para jogar
 _jogo_cache: dict = {"t": 0.0, "nome": None}
 
 
+# ---- modo jogo MANUAL ("Jarvis, modo jogo" / "Jarvis, modo normal"): vale como se um jogo estivesse aberto (o modelo e o Whisper saem da
+# placa de vídeo, o agente usa o modelo leve, nada mexe em janela sem confirmar). Para jogos que o Jarvis não reconhece pelo processo.
+NOME_MODO_JOGO = "Modo jogo"
+ARQ_MODO_JOGO = Path.home() / ".openjarvis" / "jarvis-modo-jogo.json"
+MODO_JOGO: dict = {"ligado": False}
+
+
+MODO_JOGO_VALIDADE_S = 6 * 3600   # o modo manual salvo só vale se foi ligado há menos de 6 h (reabrir o Jarvis no meio da partida)
+
+
+def carregar_modo_jogo(arquivo: Path | None = None, agora: float | None = None) -> bool:
+    """Lê o estado salvo (ausente/quebrado = desligado) e o aplica. Fica salvo para o modo valer se o Jarvis reabrir no meio da partida,
+    mas SÓ por 6 h: em 12/11 o modo ficou ligado de uma noite para o dia seguinte e o Jarvis passou o dia sem jogo nenhum com o Whisper
+    pequeno, sem a IA local e chamando só por "Hey Jarvis" (parecia que ele "não ouvia"). Passou do prazo = volta ao modo normal e regrava."""
+    destino = arquivo or ARQ_MODO_JOGO
+    MODO_JOGO["expirou"] = False
+    try:
+        dados = json.loads(destino.read_text("utf-8-sig"))
+        ligado = bool(isinstance(dados, dict) and dados.get("ligado") is True)
+        if ligado and (agora if agora is not None else time.time()) - destino.stat().st_mtime > MODO_JOGO_VALIDADE_S:
+            ligado = False
+            MODO_JOGO["expirou"] = True
+            try:
+                destino.write_text(json.dumps({"ligado": False}), "utf-8")
+            except OSError:
+                pass
+        MODO_JOGO["ligado"] = ligado
+    except Exception:  # noqa: BLE001
+        MODO_JOGO["ligado"] = False
+    _jogo_cache.update(t=0.0, nome=None)
+    return MODO_JOGO["ligado"]
+
+
+def definir_modo_jogo(ligado: bool, arquivo: Path | None = None) -> None:
+    MODO_JOGO["ligado"] = bool(ligado)
+    _jogo_cache.update(t=0.0, nome=None)
+    destino = arquivo or ARQ_MODO_JOGO
+    try:
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        destino.write_text(json.dumps({"ligado": bool(ligado)}), "utf-8")
+    except OSError:
+        pass   # não salvar não derruba nada: o modo vale até o Jarvis fechar
+
+
+def jogo_detectado() -> str | None:
+    """Só o jogo de verdade (processo em execução), sem contar o modo manual."""
+    return _jogo_por_processo()
+
+
 def jogo_aberto() -> str | None:
-    """Nome do jogo competitivo rodando agora (Helldivers 2, Rainbow Six) ou None. Cache de 3 s."""
+    """Nome do jogo rodando agora, ou "Modo jogo" se o Gian o ligou à mão, ou None."""
+    if MODO_JOGO["ligado"]:
+        return NOME_MODO_JOGO
+    return _jogo_por_processo()
+
+
+def _jogo_por_processo() -> str | None:
+    """Nome do jogo rodando agora (Helldivers 2, Rainbow Six, Cyberpunk 2077...) ou None. Cache de 3 s."""
     agora = time.time()
     if agora - _jogo_cache["t"] < 3.0:
         return _jogo_cache["nome"]
@@ -153,7 +210,7 @@ def jogo_aberto() -> str | None:
             except psutil.Error:
                 continue
             if n in procurados:
-                nome = {"helldivers2": "Helldivers 2"}.get(n, "Rainbow Six" if n.startswith("rainbowsix") else n)
+                nome = {"helldivers2": "Helldivers 2", "cyberpunk2077": "Cyberpunk 2077"}.get(n, "Rainbow Six" if n.startswith("rainbowsix") else n)
                 break
     except Exception:
         pass
