@@ -4816,19 +4816,19 @@ def _L(t_, x_, y_, h_=22, w_=100):
     return {"t": t_, "x": x_, "y": y_, "w": w_, "h": h_}
 _LINHAS_ZAP = [
     _L("WhatsApp", 79, 22), _L("Conversas", 140, 92, 28), _L("Não lidas 1", 256, 246), _L("Tudo", 158, 246),
-    _L("Prinzessin", 238, 326, 24), _L("13:16", 407, 330, 18), _L("Ligação de v...", 269, 364),
+    _L("Contato Um", 238, 326, 24), _L("13:16", 407, 330, 18), _L("Ligação de v...", 269, 364),
     _L("+55 1... (você)", 238, 440, 24), _L("09:13", 407, 444, 18), _L("http://192.16...", 270, 478),
-    _L("Maicon Dias", 238, 554, 24), _L("13:01", 407, 558, 18), _L("preciso achar uma ...", 238, 592),
+    _L("Lucas Teste", 238, 554, 24), _L("13:01", 407, 558, 18), _L("preciso achar uma ...", 238, 592),
     _L("Games - Amp...", 238, 668, 24), _L("12:54", 407, 672, 18), _L("~llusk'a: 2 fot...", 238, 706),
-    _L("Amparo News", 275, 783, 24), _L("12:45", 407, 787, 18), _L("~News: Deze...", 238, 820), _L("2", 432, 829, 18, 10),
-    _L("Maicon Dias", 611, 95, 24),
-    _L("A IA tentando fazer", 700, 395), _L("Cara incrível o gêmini", 615, 845), _L("simplesmente me dar toda", 615, 875), _L("13:01", 1150, 905, 16),
+    _L("Bairro News", 275, 783, 24), _L("12:45", 407, 787, 18), _L("~News: Deze...", 238, 820), _L("2", 432, 829, 18, 10),
+    _L("Lucas Teste", 611, 95, 24),
+    _L("A IA tentando fazer", 700, 395), _L("Olha que legal o teste", 615, 845), _L("simplesmente me dar toda", 615, 875), _L("13:01", 1150, 905, 16),
     _L("Blz", 615, 960), _L("Tamos na sala assistindo", 615, 1010), _L("Digite uma mensagem", 640, 1480)]
 
 
 def _cor_zap(x_, y_):
     if 415 <= x_ <= 480 and 797 <= y_ <= 863:
-        return (33, 192, 99)                       # badge verde da conversa "Amparo News"
+        return (33, 192, 99)                       # badge verde da conversa "Bairro News"
     if x_ >= 690 and 380 <= y_ <= 430:
         return (20, 77, 55)                        # balão enviado
     if x_ >= 500 and 150 <= y_ <= 1450:
@@ -4837,14 +4837,14 @@ def _cor_zap(x_, y_):
 
 
 _ls = jz.analisar_lista(_LINHAS_ZAP, _cor_zap, 1.0)
-confere("zapjanela.lista_acha_as_conversas", [x_["nome"] for x_ in _ls["conversas"]] == ["Prinzessin", "+55 1... (você)", "Maicon Dias", "Games - Amp", "Amparo News"], str([x_["nome"] for x_ in _ls["conversas"]]))
-confere("zapjanela.so_a_do_badge_verde_e_nao_lida", [x_["nome"] for x_ in _ls["conversas"] if x_["nao_lida"]] == ["Amparo News"] and _ls["nao_lidas"] == 1)
+confere("zapjanela.lista_acha_as_conversas", [x_["nome"] for x_ in _ls["conversas"]] == ["Contato Um", "+55 1... (você)", "Lucas Teste", "Games - Amp", "Bairro News"], str([x_["nome"] for x_ in _ls["conversas"]]))
+confere("zapjanela.so_a_do_badge_verde_e_nao_lida", [x_["nome"] for x_ in _ls["conversas"] if x_["nao_lida"]] == ["Bairro News"] and _ls["nao_lidas"] == 1)
 confere("zapjanela.numero_do_badge_nao_entra_na_previa", [x_["previa"] for x_ in _ls["conversas"]][4] == "~News: Deze...", str([x_["previa"] for x_ in _ls["conversas"]]))
 confere("zapjanela.ligacao_detectada", _ls["conversas"][0]["ligacao"] and not _ls["conversas"][2]["ligacao"] and _ls["conversas"][0]["hora"] == "13:16")
 _cv = jz.analisar_conversa(_LINHAS_ZAP, _cor_zap, 1537, 1.0)
-confere("zapjanela.conversa_aberta", _cv["com"] == "Maicon Dias" and [m_["lado"] for m_ in _cv["mensagens"]] == ["eu", "ele", "ele", "ele"], str(_cv))
-confere("zapjanela.junta_as_linhas_do_mesmo_balao_e_ignora_hora_e_campo_de_digitar", _cv["mensagens"][1]["texto"] == "Cara incrível o gêmini simplesmente me dar toda" and "Digite" not in str(_cv), str(_cv["mensagens"]))
-confere("zapjanela.novas_depois_da_ultima_sua", jz._novas_da_conversa(_cv) == ["Cara incrível o gêmini simplesmente me dar toda", "Blz", "Tamos na sala assistindo"], str(jz._novas_da_conversa(_cv)))
+confere("zapjanela.conversa_aberta", _cv["com"] == "Lucas Teste" and [m_["lado"] for m_ in _cv["mensagens"]] == ["eu", "ele", "ele", "ele"], str(_cv))
+confere("zapjanela.junta_as_linhas_do_mesmo_balao_e_ignora_hora_e_campo_de_digitar", _cv["mensagens"][1]["texto"] == "Olha que legal o teste simplesmente me dar toda" and "Digite" not in str(_cv), str(_cv["mensagens"]))
+confere("zapjanela.novas_depois_da_ultima_sua", jz._novas_da_conversa(_cv) == ["Olha que legal o teste simplesmente me dar toda", "Blz", "Tamos na sala assistindo"], str(jz._novas_da_conversa(_cv)))
 confere("zapjanela.ultima_e_sua_sem_novas", jz._novas_da_conversa({"com": "x", "mensagens": [{"lado": "ele", "texto": "a"}, {"lado": "eu", "texto": "ok"}]}) == [])
 confere("zapjanela.balao_branco_tema_claro", jz._lado((255, 255, 255)) == "ele" and jz._lado((217, 253, 211)) == "eu" and jz._lado((22, 23, 23)) == "")
 _ler_ant = jz.ler_janela
@@ -4854,21 +4854,21 @@ _cv_blz = {"com": "Esposa", "mensagens": [{"lado": "eu", "texto": "Estamos chega
 jz.ler_janela = lambda avisar=None: ((avisar() if avisar else None), (_ls, _cv, ""))[1]
 CTX_Z = Ctx()
 r_ = c.tratar(c.Fala("quem mandou mensagem"), CTX_Z)
-confere("zapjanela.quem_mandou_diz_so_o_nome_da_nao_lida", r_.startswith("Mensagem nova de: Amparo News.") and "preciso achar" not in r_ and any("Vou olhar a janela" in x_ for x_ in CTX_Z.falado), str(r_))
+confere("zapjanela.quem_mandou_diz_so_o_nome_da_nao_lida", r_.startswith("Mensagem nova de: Bairro News.") and "preciso achar" not in r_ and any("Vou olhar a janela" in x_ for x_ in CTX_Z.falado), str(r_))
 r_ = c.tratar(c.Fala("qual é a mensagem"), Ctx())
-confere("zapjanela.mensagem_le_a_conversa_aberta_depois_da_sua_ultima", r_.startswith("Maicon Dias mandou 3 mensagens. Primeiro: Cara incrível") and r_.endswith("Depois: Blz. Depois: Tamos na sala assistindo"), str(r_))
+confere("zapjanela.mensagem_le_a_conversa_aberta_depois_da_sua_ultima", r_.startswith("Lucas Teste mandou 3 mensagens. Primeiro: Cara incrível") and r_.endswith("Depois: Blz. Depois: Tamos na sala assistindo"), str(r_))
 jz.ler_janela = lambda avisar=None: (_ls, {"com": "Esposa", "mensagens": [{"lado": "eu", "texto": "Ok"}]}, "")
 r_ = c.tratar(c.Fala("qual é a mensagem"), Ctx())
-confere("zapjanela.sem_novas_na_aberta_le_as_previas_das_nao_lidas", r_.startswith("Amparo News: ~News: Deze...") and "abra a conversa" in r_, str(r_))
+confere("zapjanela.sem_novas_na_aberta_le_as_previas_das_nao_lidas", r_.startswith("Bairro News: ~News: Deze...") and "abra a conversa" in r_, str(r_))
 r_ = c.tratar(c.Fala("leia a conversa"), Ctx())
 confere("zapjanela.leia_a_conversa_com_ultima_sua", "a última mensagem é sua" in r_, str(r_))
 jz.ler_janela = lambda avisar=None: (_ls, _cv_blz and {"com": "Esposa", "mensagens": _cv_blz["mensagens"][:3]}, "")
 confere("zapjanela.do_blz_ate_o_ultimo", c.tratar(c.Fala("leia a conversa"), Ctx()) == "Esposa mandou 2 mensagens. Primeiro: Blz. Depois: Tamos na sala assistindo", str(c.tratar(c.Fala("leia a conversa"), Ctx())))
 jz.ler_janela = lambda avisar=None: ((avisar() if avisar else None), (_ls, _cv, ""))[1]
 r_ = c.tratar(c.Fala("alguém me ligou"), Ctx())
-confere("zapjanela.ligacao_da_lista", r_ == "Chamada de Prinzessin." or r_ == "Chamada perdida de Prinzessin.", str(r_))
-r_ = c.tratar(c.Fala("qual a mensagem da Amparo News"), Ctx())
-confere("zapjanela.de_uma_pessoa_usa_a_previa", r_.startswith("Amparo News, última mensagem: ~News: Deze..."), str(r_))
+confere("zapjanela.ligacao_da_lista", r_ == "Chamada de Contato Um." or r_ == "Chamada perdida de Contato Um.", str(r_))
+r_ = c.tratar(c.Fala("qual a mensagem da Bairro News"), Ctx())
+confere("zapjanela.de_uma_pessoa_usa_a_previa", r_.startswith("Bairro News, última mensagem: ~News: Deze..."), str(r_))
 confere("zapjanela.nome_que_nao_e_pessoa_passa", c.tratar(c.Fala("qual a mensagem do erro 31"), Ctx()) is None or "WhatsApp" not in (c.tratar(c.Fala("qual a mensagem do erro 31"), Ctx()) or ""))
 jz.ler_janela = lambda avisar=None: (None, None, "O WhatsApp está minimizado. Deixe a janela aberta, mesmo atrás das outras, para eu conseguir ler.")
 confere("zapjanela.minimizado_avisa", c.tratar(c.Fala("quem mandou mensagem"), Ctx()).startswith("O WhatsApp está minimizado"))
@@ -5866,11 +5866,11 @@ c.GANCHO_MODO_JOGO["aplicar"] = None
 c.MODO_JOGO_PENDENTE.clear()
 
 # --- 09/11: leitura do texto selecionado inteira (não só 600 caracteres) e sem a hora das mensagens do WhatsApp
-_zap = ("[11:05, 04/11/2026] Maicon Dias: Esse é o nível de respeito. [11:06, 04/11/2026] Maicon Dias: cara... equipe 0 ajuda\n"
-        "[11:08, 04/11/2026] Ana Lima: concordo, 100% [11:09:30, 4/11/26] Maicon Dias: o joao se demitiu")
+_zap = ("[11:05, 04/11/2026] Lucas Teste: Esse é o nível de respeito. [11:06, 04/11/2026] Lucas Teste: cara... sem internet hoje\n"
+        "[11:08, 04/11/2026] Ana Lima: concordo, 100% [11:09:30, 4/11/26] Lucas Teste: a reuniao foi adiada")
 _lim = c.limpar_conversa(_zap)
 confere("leitura.zap_sem_hora_nem_data", not re.search(r"\d{1,2}:\d{2}|\d{2}/\d{2}/\d{4}|\[|\]", _lim), _lim) if (re := __import__("re")) else None
-confere("leitura.zap_nome_so_quando_muda", _lim == "Maicon Dias: Esse é o nível de respeito. cara... equipe 0 ajuda Ana Lima: concordo, 100% Maicon Dias: o joao se demitiu", _lim)
+confere("leitura.zap_nome_so_quando_muda", _lim == "Lucas Teste: Esse é o nível de respeito. cara... sem internet hoje Ana Lima: concordo, 100% Lucas Teste: a reuniao foi adiada", _lim)
 confere("leitura.texto_comum_passa_igual", c.limpar_conversa("Reunião às 11:05 de 04/11/2026: levar o notebook.") == "Reunião às 11:05 de 04/11/2026: levar o notebook.")
 confere("leitura.zap_vazio_nao_quebra", c.limpar_conversa("") == "" and c.limpar_conversa("[11:05, 04/11/2026] Ana:") in ("", "[11:05, 04/11/2026] Ana:"))
 _longo = " ".join(f"Frase número {i} do texto que o Gian selecionou para ouvir." for i in range(1, 80))   # ~4.300 caracteres
@@ -5878,7 +5878,7 @@ _r_lg = c.ler_em_partes(_longo)
 confere("leitura.texto_longo_vem_inteiro", len(_r_lg) > 4000 and "Frase número 79" in _r_lg and "Ainda tem mais" not in _r_lg and c.LEITURA["resto"] == [], f"{len(_r_lg)}")
 confere("leitura.so_parte_acima_do_teto", c.MAX_PARTE_LEITURA >= 10000 and len(c.partir_leitura("palavra " * 3000)) >= 2)
 _r_zap = c.ler_em_partes(_zap)
-confere("leitura.ler_em_partes_limpa_conversa", "11:05" not in _r_zap and _r_zap.startswith("Maicon Dias: Esse"), _r_zap)
+confere("leitura.ler_em_partes_limpa_conversa", "11:05" not in _r_zap and _r_zap.startswith("Lucas Teste: Esse"), _r_zap)
 # fala por pedaços (texto longo): toca todos na ordem, sintetiza o próximo enquanto toca, 'Hey Jarvis' corta o resto, falha no meio não repete
 _ordem: list = []
 _parar = threading.Event() if "threading" in globals() else __import__("threading").Event()

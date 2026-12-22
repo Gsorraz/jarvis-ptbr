@@ -1376,7 +1376,7 @@ def ficou_privado(antes: int) -> bool:
     return PRIVADO.get("n", 0) > antes   # só o contador: se o comando demorou mais de 15 s depois de ler o WhatsApp, ainda é privado
 LEITURA_VALE_S = 900
 
-# conversa do WhatsApp copiada: "[11:05, 04/11/2026] Maicon Dias: texto". A hora não é lida; o nome só quando quem fala muda.
+# conversa do WhatsApp copiada: "[11:05, 04/11/2026] Lucas Teste: texto". A hora não é lida; o nome só quando quem fala muda.
 _RE_MSG_ZAP = re.compile(r"\[\d{1,2}:\d{2}(?::\d{2})?,?\s*\d{1,2}/\d{1,2}/\d{2,4}\]\s*(?P<n>[^:\[\]\n\s][^:\[\]\n]{0,39}?):[ \t]*")
 
 

@@ -4,6 +4,7 @@ Assistente de voz **local** para Windows, em português do Brasil, construído e
 [OpenJarvis](https://github.com/open-jarvis/OpenJarvis) (Stanford). Fica ouvindo na bandeja; você diz
 **"Hey Jarvis"** (ou só "Jarvis"), fala o pedido e ele responde falando. Tudo roda no próprio PC:
 Whisper para ouvir, Kokoro para falar e um modelo do Ollama (ex.: `qwen3.5:9b`) para pensar.
+A única exceção é opcional: o resumo de pesquisas pela nuvem, ligado só se você definir `GEMINI_API_KEY`.
 
 ## O que ele faz
 - **Comandos de voz**: Spotify (tocar, pular, playlist, volume), controle do PC, ditado, hora e data, clima,
@@ -37,6 +38,12 @@ Whisper para ouvir, Kokoro para falar e um modelo do Ollama (ex.: `qwen3.5:9b`) 
 | `jarvis_base.py` | Busca offline numa base de conhecimento em `.md` (seus próprios arquivos em `~/.openjarvis/base-conhecimento/`) |
 | `jarvis_painel.py` | Janela para mostrar e copiar um texto (SQL, comando) que o Jarvis explicou |
 | `jarvis_calibrar.py` | Mede o microfone e sugere a sensibilidade da ativação |
+| `jarvis_fala_natural.py` | Lê mensagens de um jeito mais humano (abreviações, risadas, emojis) |
+| `jarvis_traces.py` / `jarvis_aprender.py` | Aprendizado local: aprende "frase falada -> comando" com o uso (`aprendizado.ps1` para ver, exportar e apagar) |
+| `jarvis_resumo_nuvem.py` | Opcional: resumo de pesquisa pelo Gemini (só com `GEMINI_API_KEY`; sem ela, nada vai para a nuvem) |
+| `jarvis_abertura.py`, `jarvis_instancia.py` | Cartão de abertura, instância única e recuperação quando o Jarvis trava |
+| `jarvis_menu.py`, `jarvis_par.py` | Menu da bandeja e par com o Ollama (abrir/fechar juntos) |
+| `criar_runtime_jarvis.ps1`, `personalizar_exe_jarvis.py` | Cópia do Python com nome e ícone "Jarvis" no Gerenciador de Tarefas |
 | `testes_jarvis.py`, `testes/` | Testes de lógica e simulações sem microfone |
 
 ## Instalar
