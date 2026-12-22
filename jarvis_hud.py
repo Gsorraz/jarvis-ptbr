@@ -17,6 +17,7 @@ from __future__ import annotations
 import ctypes
 import io
 import json
+import shutil
 import math
 import os
 import threading
@@ -136,6 +137,74 @@ JOGOS_PROTEGIDOS = {"helldivers2", "rainbowsix", "rainbowsix_vulkan", "rainbowsi
                     "cyberpunk2077"}   # 09/11: sem ele na lista o Jarvis segurava ~11 GB da placa de 12 GB e o Gian tinha de fechá-lo para jogar
 _jogo_cache: dict = {"t": 0.0, "nome": None}
 
+# ---- jogos que o Gian ENSINOU ("Jarvis, isso é um jogo" com o jogo na frente): guardados em jarvis-jogos.json ({"processo": "Nome"}).
+# Reconhecer o jogo pelo processo faz o Jarvis entrar em modo jogo SOZINHO ao abrir (libera os ~9 GB de VRAM antes do jogo precisar),
+# em vez de o Gian trocar no meio da partida e ficar com lag até a placa se recuperar (Zelda, 23/11).
+ARQ_JOGOS = Path.home() / ".openjarvis" / "jarvis-jogos.json"
+NAO_E_JOGO = frozenset({
+    "explorer", "chrome", "msedge", "firefox", "brave", "opera", "operagx", "vivaldi", "waterfox", "iexplore", "code", "devenv", "pycharm64", "python",
+    "pythonw", "py", "cmd", "powershell", "pwsh", "windowsterminal", "conhost", "taskmgr", "notepad", "notepad++", "spotify", "discord", "whatsapp",
+    "telegram", "steam", "steamwebhelper", "epicgameslauncher", "battle.net", "galaxyclient", "ubisoftconnect", "upc", "eadesktop", "origin",
+    "applicationframehost", "searchhost", "startmenuexperiencehost", "shellexperiencehost", "textinputhost", "lockapp", "claude", "teamviewer",
+    "outlook", "winword", "excel", "powerpnt", "vlc", "mpv", "obs64", "jarvis", "wscript", "ollama", "ollama app", "dwm", "systemsettings",
+    "mmc", "regedit", "msteams", "ms-teams", "slack", "zoom", "anydesk", "wmplayer", "video.ui", "microsoft.media.player",
+    "mstsc", "ssms", "msaccess", "onenote", "acrobat", "acrord32", "idea64", "rider64", "postman", "onedrive", "thunderbird", "soffice", "7zfm",
+    "filezilla", "putty", "winscp", "tailscale", "openvpn", "wireguard", "sqlservr", "teams", "gold", "managergold", "pdvgold"})
+
+
+def jogos_do_usuario() -> dict:
+    """{"processo": "Nome"} dos jogos ensinados (ausente/quebrado = nenhum)."""
+    try:
+        d = json.loads(ARQ_JOGOS.read_text("utf-8-sig"))
+        if not isinstance(d, dict):
+            return {}
+        saida = {}
+        for k, v in list(d.items())[:200]:   # teto: o arquivo é relido a cada 3 s
+            proc = str(k).strip().lower().removesuffix(".exe").strip()
+            if proc and proc not in NAO_E_JOGO:   # editado à mão com "explorer": nunca vale (senão o modo jogo ficaria ligado para sempre)
+                saida[proc] = str(v)
+        return saida
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _gravar_jogos(d: dict) -> bool:
+    try:
+        ARQ_JOGOS.parent.mkdir(parents=True, exist_ok=True)
+        if ARQ_JOGOS.exists():   # arquivo ilegível não é apagado sem cópia
+            try:
+                json.loads(ARQ_JOGOS.read_text("utf-8-sig"))
+            except Exception:  # noqa: BLE001
+                shutil.copy2(ARQ_JOGOS, ARQ_JOGOS.with_suffix(".bak"))
+        tmp = ARQ_JOGOS.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), "utf-8")
+        os.replace(tmp, ARQ_JOGOS)
+        _jogo_cache.update(t=0.0, nome=None)
+        return True
+    except OSError:
+        return False
+
+
+def registrar_jogo(processo: str, nome: str = "") -> str:
+    """Guarda o processo como jogo. Devolve "" se guardou, "ja" se já estava, "nao" se é programa comum (navegador, Explorer...), "erro" se não gravou."""
+    proc = (processo or "").lower().removesuffix(".exe").strip()
+    if not proc or proc in NAO_E_JOGO or proc in JOGOS_PROTEGIDOS:
+        return "ja" if proc in JOGOS_PROTEGIDOS else "nao"
+    d = jogos_do_usuario()
+    if proc in d:
+        return "ja"
+    d[proc] = nome.strip() or proc
+    return "" if _gravar_jogos(d) else "erro"
+
+
+def esquecer_jogo(processo: str) -> bool:
+    proc = (processo or "").lower().removesuffix(".exe").strip()
+    d = jogos_do_usuario()
+    if proc not in d:
+        return False
+    del d[proc]
+    return _gravar_jogos(d)
+
 
 # ---- modo jogo MANUAL ("Jarvis, modo jogo" / "Jarvis, modo normal"): vale como se um jogo estivesse aberto (o modelo e o Whisper saem da
 # placa de vídeo, o agente usa o modelo leve, nada mexe em janela sem confirmar). Para jogos que o Jarvis não reconhece pelo processo.
@@ -181,6 +250,21 @@ def definir_modo_jogo(ligado: bool, arquivo: Path | None = None) -> None:
         pass   # não salvar não derruba nada: o modo vale até o Jarvis fechar
 
 
+def limpar_env_tcl(env=None) -> list:
+    """TCL_LIBRARY / TK_LIBRARY que apontam para uma pasta que não existe mais são removidos (devolve os nomes removidos).
+    21/12 (log de 05/12 e 18/12): "HUD desativado: Can't find a usable init.tcl ... _MEI...\\_tcl_data": o Jarvis.exe (PyInstaller) deixa essas variáveis
+    apontando para a pasta temporária DELE, que some quando o launcher termina; o Jarvis herdava a variável e o Tk não achava o Tcl (sem indicador na
+    tela naquela partida). Sem a variável o Python acha o Tcl sozinho."""
+    env = os.environ if env is None else env
+    tirados = []
+    for nome in ("TCL_LIBRARY", "TK_LIBRARY"):
+        valor = env.get(nome)
+        if valor and not os.path.isdir(valor):
+            env.pop(nome, None)
+            tirados.append(nome)
+    return tirados
+
+
 def jogo_detectado() -> str | None:
     """Só o jogo de verdade (processo em execução), sem contar o modo manual."""
     return _jogo_por_processo()
@@ -203,14 +287,15 @@ def _jogo_por_processo() -> str | None:
         import psutil
 
         extras = {x.strip().lower() for x in os.environ.get("JARVIS_JOGOS", "").split(",") if x.strip()}
-        procurados = JOGOS_PROTEGIDOS | extras
+        ensinados = jogos_do_usuario()
+        procurados = JOGOS_PROTEGIDOS | extras | set(ensinados)
         for p in psutil.process_iter(["name"]):
             try:
                 n = (p.info["name"] or "").lower().removesuffix(".exe")
             except psutil.Error:
                 continue
             if n in procurados:
-                nome = {"helldivers2": "Helldivers 2", "cyberpunk2077": "Cyberpunk 2077"}.get(n, "Rainbow Six" if n.startswith("rainbowsix") else n)
+                nome = {"helldivers2": "Helldivers 2", "cyberpunk2077": "Cyberpunk 2077"}.get(n) or ensinados.get(n) or ("Rainbow Six" if n.startswith("rainbowsix") else n)
                 break
     except Exception:
         pass
@@ -339,6 +424,7 @@ class Hud:
         try:
             import tkinter as tk
 
+            limpar_env_tcl()   # (antes de criar o Tk: veja o motivo na função)
             root = tk.Tk()
             root.withdraw()
             # "-disabled" ANTES de a janela ser criada de verdade: o Windows não ativa janela desabilitada. Sem isso o

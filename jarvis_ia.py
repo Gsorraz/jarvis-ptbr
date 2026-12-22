@@ -72,6 +72,8 @@ Lembretes e notas:
 - anota que <texto> | adiciona <item> na lista de compras | o que tem na lista de compras
 Área de transferência:
 - lê o que eu copiei | resume o que eu copiei | traduz o que eu copiei para <idioma>
+- abre a notícia sobre <assunto> no navegador | abre as notícias   (ABRE no navegador; para só OUVIR o resumo use: pesquisa <assunto>)
+- valida se o que eu selecionei é verdade | valida se o que eu copiei é verdade (pesquisa na internet e diz se é verdadeiro ou falso, com uma explicação curta)
 - traduz o que está selecionado para <idioma> | lê o que está selecionado | resume o que está selecionado
 - lembra que <fato sobre o Gian> | o que você sabe sobre mim | esquece que <fato> | esquece tudo
 - quando eu disser <nome> faz <comando> e <comando> (cria um atalho de voz) | <nome do atalho> | quais são meus atalhos | esquece o atalho <nome>
@@ -125,11 +127,12 @@ _PERMITIDOS = re.compile(
     r"abre|fecha|minimiza|maximiza|restaura|alterna|mostra a area|tira um print|tela cheia|sai da tela cheia|"
     r"proximo video|video anterior|pausa|liga a legenda|continua|proxima musica|musica anterior|que musica|toca|"
     r"aumenta|abaixa|volume em|muta|volta o som|que horas|que dia|como esta|vai chover|o que esta pesando|quanto espaco|"
-    r"pesquisa|quanto e|converte|me lembra|timer|quais sao|anota|adiciona|o que tem|le o que|resume o que|traduz o que|"
+    r"pesquisa|valida se|quanto e|converte|me lembra|timer|quais sao|anota|adiciona|o que tem|le o que|resume o que|traduz o que|"
     r"inicia um pomodoro|bloqueia a tela|proxima aba|aba anterior|reabre a aba|verifica os arquivos|"
     r"executa o comando|usa o modo|quais discos|atualiza minhas pastas|modo jogo|modo normal)\b")
-_PROIBIDOS = re.compile(r"\b(?:desliga\w*|reinicia\w*|suspende\w*|hiberna\w*|lixeira|temporarios|formata\w*|apaga\w*|"
-                        r"digita\w*|escreve\w*|cola\w*|enter)\b")
+# 22/12: por radical ("desligue", "apague", "reinicie", "digite", "cole", "formate" passavam)
+_PROIBIDOS = re.compile(r"\b(?:deslig\w*|reinici\w*|suspend\w*|hibern\w*|lixeira|temporarios|format\w*|apag\w*|"
+                        r"digit\w*|escrev\w*|col(?:a|ar|e|em|ou)|enter|usa o modo (?:online|nuvem|hibrido))\b")   # trocar para a nuvem: só o Gian, por voz
 # comandos que o modelo gerou e que fecham/bloqueiam algo: confirmo por voz antes
 _PEDE_CONFIRMACAO = re.compile(r"^(?:fecha|bloqueia)\b")
 

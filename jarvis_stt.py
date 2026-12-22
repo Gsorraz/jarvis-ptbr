@@ -93,13 +93,16 @@ def _fabrica_padrao(nome: str, device: str, compute: str):
     return WhisperModel(nome, device=device, compute_type=compute)
 
 
+ESPERA_VOLTA_S = 120.0   # s sem nenhum jogo antes de o Whisper voltar ao modelo grande na GPU (evita recarregar a cada abre/fecha do launcher)
+
+
 class Transcritor:
     """Carrega o faster-whisper uma vez e transcreve áudio WAV do microfone."""
 
     def __init__(self, *, prompt: str, modelo: str = "large-v3-turbo", modelo_cpu: str = "small",
                  device: str = "auto", fabrica: Callable | None = None, cuda_ok: Callable | None = None,
                  jogo_aberto: Callable | None = None, arquivo_log: Path | str | None = None,
-                 info: Callable[[str], None] = print, jogo_gpu: bool = False) -> None:
+                 info: Callable[[str], None] = print, jogo_gpu: bool = False, espera_volta: float | None = None) -> None:
         self.prompt = prompt
         self.nome_gpu, self.nome_cpu = modelo, modelo_cpu
         self.device_pedido = (device or "auto").lower()
@@ -112,6 +115,8 @@ class Transcritor:
         self.device = None          # "cuda" ou "cpu" (onde está carregado agora)
         self.descricao = "não carregado"
         self.jogo_gpu = bool(jogo_gpu)   # com jogo aberto: modelo PEQUENO na GPU (~0,5 GB) em vez de ir para a CPU (lenta e disputa o processador com o jogo)
+        self.espera_volta = ESPERA_VOLTA_S if espera_volta is None else float(espera_volta)   # s SEM jogo antes de voltar ao modelo grande
+        self._sem_jogo_desde: float | None = None   # desde quando não há jogo (None = há jogo agora)
         self._leve_na_gpu = False   # está com o modelo pequeno na GPU por causa de um jogo?
         self.quer_gpu = False       # ficou na CPU só por causa de um jogo? então volta depois
         self._ultima_troca = 0.0
@@ -129,8 +134,7 @@ class Transcritor:
             list(segs)
         except Exception as exc:  # falta de cuBLAS, VRAM, modelo não baixado...
             self.info(f"STT: {nome} em {device}/{compute} não deu certo ({type(exc).__name__}: {str(exc)[:120]}).")
-            self.modelo = None
-            gc.collect()
+            self.modelo = None   # 22/12: sem gc.collect() aqui (ver _descarregar)
             return False
         self.modelo, self.device = modelo, device
         self.descricao = f"{nome} ({device}, {compute})"
@@ -178,16 +182,25 @@ class Transcritor:
         except Exception as exc:
             self.info(f"STT: não consegui descarregar o modelo ({exc}).")
         del modelo
-        gc.collect()
+        # 22/12: SEM gc.collect() explícito. Ele rodava na thread vigiar_jogo, logo depois do unload_model() do ctranslate2/CUDA, e
+        # derrubou o Jarvis em 20/12 10:29 (0x80000003 "Garbage-collecting" em _descarregar; ficou ~8 h desligado ao abrir o jogo).
+        # O unload_model() já devolve a VRAM; o resto o contador de referências libera sozinho.
 
     # ---- jogo aberto: sai da GPU / volta
-    def _acompanhar_jogo(self) -> None:
+    def _acompanhar_jogo(self, forcar: bool = False) -> None:
         if self.device_pedido != "auto":
             return
         jogo = self._jogo_aberto()
         agora = time.time()
+        # 14/11: o jogo abriu/fechou/abriu em 75 s (launcher) e a cada volta o Whisper grande (1,9 GB, ~10 s de GPU) recarregava no meio da
+        # abertura do jogo. Só volta ao grande depois de `espera_volta` s SEM jogo (o "modo normal" dito pelo Gian ignora a espera).
+        if jogo:
+            self._sem_jogo_desde = None
+        elif self._sem_jogo_desde is None or forcar:
+            self._sem_jogo_desde = agora - self.espera_volta if forcar else agora
+        estavel = (not jogo) and self._sem_jogo_desde is not None and agora - self._sem_jogo_desde >= self.espera_volta
         if self._leve_na_gpu:   # está com o modelo pequeno na GPU por causa do jogo: volta ao grande quando o jogo fechar
-            if not jogo and agora - self._ultima_troca > 30:
+            if estavel and agora - self._ultima_troca > 30:
                 self._ultima_troca = agora
                 if self._cuda_ok():
                     anterior = (self.modelo, self.device, self.descricao)
@@ -228,7 +241,7 @@ class Transcritor:
             self._ultima_troca = agora
             if not self._tentar(self.nome_cpu, "cpu", "int8"):
                 raise RuntimeError("faster-whisper não carregou na CPU")
-        elif not jogo and self.quer_gpu and self.device == "cpu" and agora - self._ultima_troca > 30:
+        elif estavel and self.quer_gpu and self.device == "cpu" and agora - self._ultima_troca > 30:
             self._ultima_troca = agora
             if self._cuda_ok():
                 anterior = (self.modelo, self.device, self.descricao)
@@ -274,7 +287,7 @@ class Transcritor:
                 return
             if forcar:
                 self._ultima_troca = 0.0
-            self._acompanhar_jogo()
+            self._acompanhar_jogo(forcar)
 
     def registrar(self, texto: str, segundos: float) -> None:
         """jarvis_log.txt: data/hora, tempo, modelo e o texto, para comparar antes e depois."""

@@ -25,7 +25,7 @@ if (-not (Test-Path $uv)) { $uv = (Get-Command uv -ErrorAction Stop).Source }
 $env:PYTHONUTF8 = '1'
 Set-Location $aqui
 
-& $uv run --project $src --with pillow python criar_icone.py
+& $uv run --offline --no-sync --project $src --with pillow python criar_icone.py   # --offline --no-sync: nunca refaz/esvazia o ambiente do OpenJarvis
 if ($LASTEXITCODE -ne 0) { throw 'falha ao gerar o icone' }
 
 $w = Join-Path $env:TEMP 'jarvis_exe_build'
@@ -49,7 +49,8 @@ VSVersionInfo(
 )
 "@ | Set-Content -Path $vi -Encoding UTF8
 
-& $uv run --project $src --with pyinstaller python -m PyInstaller --noconfirm --onefile --windowed `
+& $uv run --offline --no-sync --project $src --with pyinstaller --with pillow python -m PyInstaller --noconfirm --onefile --windowed `
+    --paths $aqui --hidden-import jarvis_abertura --hidden-import jarvis_instancia --hidden-import PIL.ImageTk --hidden-import psutil `
     --name Jarvis --icon (Join-Path $aqui 'jarvis.ico') --version-file $vi `
     --distpath (Join-Path $w 'dist') --workpath (Join-Path $w 'work') --specpath $w $fonte
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller falhou ($LASTEXITCODE)" }

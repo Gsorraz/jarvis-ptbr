@@ -33,15 +33,20 @@ import numpy as np
 import sounddevice as sd
 
 import jarvis_agente
+import jarvis_aprender
 import jarvis_chamada
 import jarvis_comandos as cmds
 import jarvis_extras
 import jarvis_hud
 import jarvis_ia
+import jarvis_instancia
+import jarvis_menu
+import jarvis_par
 import jarvis_base
 import jarvis_pastas
 import jarvis_remoto
 import jarvis_stt
+import jarvis_traces
 
 # ------------------------------------------------- reconhecimento de fala (EDITE AQUI)
 # Dica de vocabulário para o Whisper (initial_prompt): nomes de programas e termos que ele erra.
@@ -73,7 +78,9 @@ LIMIAR = float(os.environ.get("JARVIS_LIMIAR", "0.4"))  # 0-1; maior = mais exig
 PAUSA_FIM_FALA = float(os.environ.get("JARVIS_PAUSA_FIM", "1.2"))  # s de silêncio para dar a fala por encerrada (era 1,5)
 CONVERSA_SEGUIDA = os.environ.get("JARVIS_SEGUIDA", "1") != "0"  # ouve de novo sem "Hey Jarvis"
 MAX_SEGUIDAS = int(os.environ.get("JARVIS_MAX_SEGUIDAS", "2"))  # quantas retomadas seguidas, no máximo
-ESPERA_SEGUIDA = 3.0  # segundos esperando a fala numa retomada (na 1ª vez, depois do "Hey Jarvis", são 5)
+ESPERA_SEGUIDA = 3.0  # segundos esperando a fala numa retomada
+ESPERA_PRIMEIRA = float(os.environ.get("JARVIS_ESPERA_PRIMEIRA", "5.0"))  # s esperando você começar a falar depois de "Jarvis" (19/11: voltou a 5; com o gravador adaptativo só vale quando você não diz nada)
+VOZ_EM_JOGO = os.environ.get("JARVIS_VOZ_EM_JOGO", "1") != "0"  # com jogo aberto continua ouvindo "Jarvis" (leve); 0 = volta ao detector "Hey Jarvis" em jogo
 
 
 def eh_so_chamada(texto: str) -> bool:
@@ -257,11 +264,26 @@ def quer_sair(texto: str) -> bool:
             or n in ("desligar", "encerrar", "desligar jarvis", "encerrar jarvis"))
 
 
+def quer_fechar_tudo(texto: str) -> bool:
+    """"Fecha tudo" / "encerra tudo" / "fecha o Jarvis e o Ollama": fecha o Jarvis E o Ollama (jogo pesado). Frases exatas: "fecha o navegador" etc.
+    continuam sendo comandos do PC. ("tchau"/"pode parar" só pausam.)"""
+    n = cmds.norm(texto)
+    n = re.sub(r"^(?:jarvis |por favor )+", "", n)
+    n = re.sub(r"(?: por favor)+$", "", n).strip()
+    n = n.removesuffix(" jarvis") if n not in ("fecha o jarvis", "fechar o jarvis", "encerra o jarvis", "feche o jarvis") else n   # "fecha tudo, Jarvis"
+    return n in ("fecha tudo", "fechar tudo", "encerra tudo", "encerrar tudo", "fecha tudo agora", "fecha o jarvis e o ollama", "fechar o jarvis e o ollama",
+                 "fecha o jarvis e o lhama", "fecha jarvis e ollama", "encerra o jarvis e o ollama", "encerrar o jarvis e o ollama",
+                 "fecha o jarvis", "fechar o jarvis", "encerra o jarvis", "feche o jarvis", "feche tudo")
+
+
 def info(msg: str) -> None:
     print(msg, flush=True)
 
 
 # ------------------------------------------------------------- bandeja
+PRAZO_SAIR_S = 12.0   # "Sair"/"fecha tudo": passado este tempo o Jarvis fecha mesmo que o Ollama ainda não tenha terminado de fechar
+
+
 class Bandeja:
     """Ícone na área de notificação. Sem pystray, vira um no-op."""
 
@@ -293,51 +315,54 @@ class Bandeja:
             pystray.MenuItem("Modo jogo (libera a placa de vídeo)", self._alternar_modo_jogo,
                              checked=lambda _i: bool(jarvis_hud.MODO_JOGO["ligado"])),
             *self._itens_voz(),
-            pystray.MenuItem("Mostrar efeito na tela", self._alternar_hud,
-                             checked=lambda _i: bool(self.hud and self.hud.habilitado)),
-            pystray.MenuItem("Agente com ferramentas (nanobot)", self._alternar_agente,
-                             checked=lambda _i: bool(self.agente and self.agente.ligado)),
-            pystray.MenuItem("Indicador na tela (sempre por cima)", pystray.Menu(
-                *[pystray.MenuItem(jarvis_hud.NOMES_MODO_IND[m_], self._indicador_modo(m_),
-                                   checked=(lambda m_: lambda _i: bool(self.hud and self.hud.ind["modo"] == m_))(m_), radio=True)
-                  for m_ in jarvis_hud.MODOS_INDICADOR],
-                pystray.Menu.SEPARATOR,
-                *[pystray.MenuItem(jarvis_hud.NOMES_CANTO[c_].capitalize(), self._indicador_canto(c_),
-                                   checked=(lambda c_: lambda _i: bool(self.hud and self.hud.ind["canto"] == c_))(c_), radio=True)
-                  for c_ in jarvis_hud.CANTOS],
-                pystray.Menu.SEPARATOR,
-                *[pystray.MenuItem(t_.capitalize(), self._indicador_tamanho(t_),
-                                   checked=(lambda t_: lambda _i: bool(self.hud and self.hud.ind["tamanho"] == t_))(t_), radio=True)
-                  for t_ in jarvis_hud.TAMANHOS])),
-            pystray.MenuItem("Celular (acesso pela rede, com código)", self._alternar_celular,
-                             checked=lambda _i: jarvis_remoto.ligado()),
-            pystray.MenuItem("Diagnóstico da chamada por voz (10 min)", self._ligar_diagnostico,
-                             checked=lambda _i: depuracao_ativa()),
-            pystray.MenuItem("Como me chamar", pystray.Menu(
-                pystray.MenuItem("Só \"Jarvis\" (o Whisper ouve o microfone)", self._escolher_ativacao("voz"),
-                                 checked=lambda _i: MODO_ATIVACAO == "voz", radio=True),
-                pystray.MenuItem("\"Hey Jarvis\" (detector leve, não transcreve nada)", self._escolher_ativacao("detector"),
-                                 checked=lambda _i: MODO_ATIVACAO == "detector", radio=True))),
-            pystray.MenuItem("Sensibilidade do Hey Jarvis", pystray.Menu(
-                pystray.MenuItem("Normal (menos chamadas por engano)", self._escolher_sensibilidade("normal"),
-                                 checked=lambda _i: nivel_atual() == "normal", radio=True),
-                pystray.MenuItem("Alta (padrão)", self._escolher_sensibilidade("alta"),
-                                 checked=lambda _i: nivel_atual() == "alta", radio=True),
-                pystray.MenuItem("Máxima (voz bem baixa)", self._escolher_sensibilidade("maxima"),
-                                 checked=lambda _i: nivel_atual() == "maxima", radio=True))),
-            pystray.MenuItem("Modo do agente", pystray.Menu(
-                pystray.MenuItem("Automático (local; nuvem de reserva)", self._escolher_modo("auto"),
-                                 checked=lambda _i: self._modo_atual() == "auto", radio=True),
-                pystray.MenuItem("Só local (offline)", self._escolher_modo("local"),
-                                 checked=lambda _i: self._modo_atual() == "local", radio=True),
-                pystray.MenuItem("Nuvem primeiro (online)", self._escolher_modo("nuvem"),
-                                 checked=lambda _i: self._modo_atual() == "nuvem", radio=True))),
+            # 21/12: menu CURTO (cabe sempre na tela, "Sair" sempre visível); o resto fica em "Mais opções"
+            pystray.MenuItem("Mais opções", pystray.Menu(
+                pystray.MenuItem("Mostrar efeito na tela", self._alternar_hud,
+                                 checked=lambda _i: bool(self.hud and self.hud.habilitado)),
+                pystray.MenuItem("Agente com ferramentas (nanobot)", self._alternar_agente,
+                                 checked=lambda _i: bool(self.agente and self.agente.ligado)),
+                pystray.MenuItem("Indicador na tela (sempre por cima)", pystray.Menu(
+                    *[pystray.MenuItem(jarvis_hud.NOMES_MODO_IND[m_], self._indicador_modo(m_),
+                                       checked=(lambda m_: lambda _i: bool(self.hud and self.hud.ind["modo"] == m_))(m_), radio=True)
+                      for m_ in jarvis_hud.MODOS_INDICADOR],
+                    pystray.Menu.SEPARATOR,
+                    *[pystray.MenuItem(jarvis_hud.NOMES_CANTO[c_].capitalize(), self._indicador_canto(c_),
+                                       checked=(lambda c_: lambda _i: bool(self.hud and self.hud.ind["canto"] == c_))(c_), radio=True)
+                      for c_ in jarvis_hud.CANTOS],
+                    pystray.Menu.SEPARATOR,
+                    *[pystray.MenuItem(t_.capitalize(), self._indicador_tamanho(t_),
+                                       checked=(lambda t_: lambda _i: bool(self.hud and self.hud.ind["tamanho"] == t_))(t_), radio=True)
+                      for t_ in jarvis_hud.TAMANHOS])),
+                pystray.MenuItem("Celular (acesso pela rede, com código)", self._alternar_celular,
+                                 checked=lambda _i: jarvis_remoto.ligado()),
+                pystray.MenuItem("Diagnóstico da chamada por voz (10 min)", self._ligar_diagnostico,
+                                 checked=lambda _i: depuracao_ativa()),
+                pystray.MenuItem("Como me chamar", pystray.Menu(
+                    pystray.MenuItem("Só \"Jarvis\" (o Whisper ouve o microfone)", self._escolher_ativacao("voz"),
+                                     checked=lambda _i: MODO_ATIVACAO == "voz", radio=True),
+                    pystray.MenuItem("\"Hey Jarvis\" (detector leve, não transcreve nada)", self._escolher_ativacao("detector"),
+                                     checked=lambda _i: MODO_ATIVACAO == "detector", radio=True))),
+                pystray.MenuItem("Sensibilidade do Hey Jarvis", pystray.Menu(
+                    pystray.MenuItem("Normal (menos chamadas por engano)", self._escolher_sensibilidade("normal"),
+                                     checked=lambda _i: nivel_atual() == "normal", radio=True),
+                    pystray.MenuItem("Alta (padrão)", self._escolher_sensibilidade("alta"),
+                                     checked=lambda _i: nivel_atual() == "alta", radio=True),
+                    pystray.MenuItem("Máxima (voz bem baixa)", self._escolher_sensibilidade("maxima"),
+                                     checked=lambda _i: nivel_atual() == "maxima", radio=True))),
+                pystray.MenuItem("Modo do agente", pystray.Menu(
+                    pystray.MenuItem("Automático (local; nuvem de reserva)", self._escolher_modo("auto"),
+                                     checked=lambda _i: self._modo_atual() == "auto", radio=True),
+                    pystray.MenuItem("Só local (offline)", self._escolher_modo("local"),
+                                     checked=lambda _i: self._modo_atual() == "local", radio=True),
+                    pystray.MenuItem("Nuvem primeiro (online)", self._escolher_modo("nuvem"),
+                                     checked=lambda _i: self._modo_atual() == "nuvem", radio=True))),
+            )),
             pystray.MenuItem("Abrir log", self._abrir_log),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Sair", self._sair),
+            pystray.MenuItem("Sair (fecha o Jarvis e o Ollama)" if jarvis_par.ativo() else "Sair", self._sair),
         )
-        self.icone = pystray.Icon("jarvis_escuta", self._imagem("carregando"),
-                                  "Jarvis: carregando...", menu)
+        self.icone = jarvis_menu.criar_icone(pystray, "jarvis_escuta", self._imagem("carregando"), "Jarvis: carregando...", menu,
+                                                registrar=info, acao_sair=self._sair)
         self.icone.run_detached()
 
     def _imagem(self, estado: str):
@@ -504,21 +529,55 @@ class Bandeja:
             pass
 
     def _sair(self, _icone, _item) -> None:
+        """Ícone > Sair (e "Jarvis, fecha tudo", e o Ollama fechado): fecha o Jarvis E o Ollama (JARVIS_PAR_OLLAMA=0 deixa o Ollama aberto)."""
+        # Relógio de segurança: fechar o Ollama não pode segurar o Jarvis (jogo pesado: o Gian quer tudo fechado). Passou do prazo, sai assim mesmo.
+        relogio = threading.Timer(PRAZO_SAIR_S, os._exit, (0,))
+        relogio.daemon = True
+        relogio.start()
+        jarvis_par.marcar_encerrando()   # o vigia do Ollama e o reinício por GPU não reabrem o Ollama que vai ser fechado agora
+        try:   # 22/12: o log não dizia por que o Jarvis fechou (9 sessões curtas sem motivo)
+            info(f"Encerrando: Sair ({'menu do ícone' if _item is not None else threading.current_thread().name}).")
+        except Exception:  # noqa: BLE001
+            pass
+        try:   # 22/12: o servidor do Chatterbox (GPU) ficava aberto depois do Sair
+            _cb = sys.modules.get("vozes.voz_chatterbox")
+            if _cb is not None and _cb.ativado():
+                _cb.desligar_servidor()
+        except Exception:  # noqa: BLE001
+            pass
         try:
-            self.icone.stop()
+            if jarvis_par.ativo():
+                jarvis_par.encerrar_ollama(info)
+        except Exception as exc:  # noqa: BLE001 (nunca impede o Jarvis de fechar)
+            info(f"Não consegui fechar o Ollama: {type(exc).__name__}: {exc}")
+        try:
+            jarvis_instancia.apagar()   # o os._exit abaixo pula o atexit: sem isto o Jarvis fechado ficava "travado" no arquivo de instância
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self.icone is not None:
+                self.icone.stop()
         finally:
             os._exit(0)
 
 
-def instancia_unica() -> bool:
+def instancia_unica(nome: str = "Global\\JarvisEscutaOpenJarvis") -> bool:
     """Impede dois Jarvis disputando o microfone."""
     if os.name != "nt":
         return True
     import ctypes
 
-    k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-    k32.CreateMutexW(None, False, "Global\\JarvisEscutaOpenJarvis")
-    return k32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    ctypes.set_last_error(0)   # (o Windows não zera o erro quando cria um mutex novo: um 183 antigo daria falso "já existe")
+    h = k32.CreateMutexW(None, False, nome)
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        if h:
+            k32.CloseHandle(h)   # 30/11: o handle do mutex JÁ EXISTENTE mantinha o mutex vivo mesmo depois de o Jarvis antigo ser encerrado
+        return False
+    return True
 
 
 # ------------------------------------------------------------- wake word
@@ -580,7 +639,12 @@ def vigiar_interrupcao(modelo, fim: threading.Event) -> bool:
     return False
 
 
+_VIGIA_FALA_TRAVA = threading.Lock()   # 22/12: um vigia por vez (pedaços seguidos abriam outro antes do anterior fechar o microfone)
+
+
 def _vigia_da_fala(fim: threading.Event) -> None:
+    if not _VIGIA_FALA_TRAVA.acquire(timeout=1.0):   # o vigia do pedaço anterior ainda não soltou o modelo/microfone: este pedaço vai sem
+        return
     try:
         if _WAKE_FALA["modelo"] is None:
             _WAKE_FALA["modelo"] = carregar_wakeword()   # segundo modelo: o da escuta principal não é compartilhado
@@ -589,6 +653,8 @@ def _vigia_da_fala(fim: threading.Event) -> None:
         if not _WAKE_FALA["falhou"]:
             _WAKE_FALA["falhou"] = True
             info(f"Interromper a fala por voz indisponível: {exc}")
+    finally:
+        _VIGIA_FALA_TRAVA.release()
 
 
 LIMITE_PEDACO_FALA = 320   # caracteres por pedaço sintetizado em textos longos
@@ -614,6 +680,8 @@ def falar_em_pedacos(texto: str, gerar, tocar, parar: threading.Event, mostrar=l
                     raise
                 info("Voz: a síntese falhou no meio do texto; parei de ler aqui.")
                 break
+            if parar.is_set():   # 22/12: pedido de parar enquanto sintetizava este pedaço
+                break
             if i + 1 < len(pedacos):
                 futuro = pool.submit(gerar, pedacos[i + 1])
             mostrar(amostras, sr)
@@ -626,10 +694,14 @@ def falar_em_pedacos(texto: str, gerar, tocar, parar: threading.Event, mostrar=l
     return tocados
 
 
-def tocar_amostras(amostras, sr: int) -> None:
+def tocar_amostras(amostras, sr: int, limpar: bool = True) -> None:
     """Toca e espera acabar, com limite de tempo (sd.wait() puro trava se o dispositivo de áudio sumir).
-    Falas longas: uma thread ouve o microfone e um 'Hey Jarvis' (ou PARAR_FALA) corta o áudio."""
-    PARAR_FALA.clear()
+    Falas longas: uma thread ouve o microfone e um 'Hey Jarvis' (ou PARAR_FALA) corta o áudio.
+    limpar=False (22/12, leitura em pedaços): NÃO zera um "para" pedido entre um pedaço e outro (antes o pedaço seguinte o apagava)."""
+    if limpar:
+        PARAR_FALA.clear()
+    elif PARAR_FALA.is_set():
+        return
     vigia_fim = threading.Event()
     if (len(amostras) / sr > 2.0 and os.environ.get("JARVIS_INTERROMPER", "1") != "0"
             and not _WAKE_FALA["falhou"] and not pausado_agora()):
@@ -638,6 +710,7 @@ def tocar_amostras(amostras, sr: int) -> None:
     fim = time.time() + len(amostras) / sr + 3.0
     try:
         while time.time() < fim and sd.get_stream().active and not PARAR_FALA.is_set():
+            jarvis_instancia.sinal_de_vida()
             time.sleep(0.05)
     except Exception:  # sem stream ativo = já terminou
         pass
@@ -704,13 +777,14 @@ def esperar_hey_jarvis(modelo, confirmar=None) -> None:
         parados = 0
         while True:
             try:
-                bloco = fila.get(timeout=10)
+                bloco = fila.get(timeout=5)
                 parados = 0
+                jarvis_instancia.sinal_de_vida()
             except queue.Empty:  # o microfone parou de entregar áudio
                 parados += 1
                 info("Aviso: o microfone não está entregando áudio (desconectado ou em uso por outro programa?).")
-                if parados >= 3:  # 30 s sem áudio: sai para o laço principal reabrir o microfone
-                    raise RuntimeError("microfone sem áudio por 30 s; reabrindo")
+                if parados >= 2:  # 10 s sem áudio (era 30 s; 29/11 o Jarvis ficou surdo meio minuto): sai para o laço principal reabrir o microfone
+                    raise RuntimeError("microfone sem áudio por 10 s; reabrindo")
                 continue
             anel.append(bloco)
             if descartar:
@@ -721,7 +795,8 @@ def esperar_hey_jarvis(modelo, confirmar=None) -> None:
                 continue
             nota = max(modelo.predict(amplificar(bloco)).values())
             if nota >= LIMIAR:
-                if confirmar is not None and nota < NOTA_SEGURA:
+                # 14/11: com jogo aberto a conferência vale SEMPRE (uma fala do jogo deu nota 0,43 e foi tratada como comando)
+                if confirmar is not None and (nota < NOTA_SEGURA or _jogo_agora()):
                     try:
                         valeu = bool(confirmar(np.concatenate(list(anel))))
                     except Exception:  # noqa: BLE001 (sem como conferir: vale, como antes)
@@ -741,6 +816,102 @@ def esperar_hey_jarvis(modelo, confirmar=None) -> None:
 
 
 # ------------------------------------------------------------------ sons
+def tocar_wav_com_prazo(tocar, dados: bytes, sample_rate: int, prazo: float) -> bool:
+    """22/12: play_wav do OpenJarvis termina em sd.wait() SEM prazo; se o fone/headset some no meio, a thread fica parada para sempre
+    SEGURANDO o FALA_LOCK (e o Jarvis inteiro emudece). Toca numa thread auxiliar e espera no máximo `prazo` s; estourou = sd.stop()
+    (destrava o sd.wait) e segue. Devolve False se estourou."""
+    erro: list = []
+
+    def _tocar() -> None:
+        try:
+            tocar(dados, sample_rate=sample_rate)
+        except Exception as exc:  # noqa: BLE001
+            erro.append(exc)
+
+    t = threading.Thread(target=_tocar, name="som", daemon=True)
+    t.start()
+    t.join(prazo)
+    if t.is_alive():
+        try:
+            sd.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        info(f"Áudio: o som não terminou em {prazo:.0f} s (dispositivo de saída sumiu?); segui sem esperar.")
+        return False
+    if erro:
+        raise erro[0]
+    return True
+
+
+def _duracao_wav(dados: bytes, sample_rate: int) -> float:
+    try:
+        with wave.open(io.BytesIO(dados), "rb") as w:
+            return w.getnframes() / float(w.getframerate() or sample_rate)
+    except Exception:  # noqa: BLE001 (não é WAV: estima por int16 mono)
+        return len(dados) / (2.0 * max(1, sample_rate))
+
+
+# 22/12 (revisão de segurança): o celular fala com o PC por HTTP na rede local; quem pegasse o token (mesma Wi-Fi) podia abrir o PowerShell,
+# mandar "digita <comando>" e "aperta enter" = executar qualquer coisa no PC. Estes pedidos agora só valem pela voz, no PC.
+# JARVIS_REMOTO_TUDO=1 volta ao comportamento antigo.
+_RE_REMOTO_BLOQUEADO = re.compile(
+    r"^(?:(?:hey |ei |oi )?jarvis,? )?(?:por favor,? )?(?:"
+    r"digit\w*|escrev\w* (?:aqui|ai|no|na|isso)|col[ae]r?\b|cola\b|aperta\w*|aperte|pression\w*|tecl\w*|"
+    r"(?:deslig|reinici|suspend|hibern|bloque|encerr)\w*(?: (?:o|a))? (?:pc|computador|notebook|maquina|windows|sistema|tela)|"
+    r"(?:agend|program)\w* (?:o |um )?(?:desligamento|reinicio)|"
+    r"execut\w*(?: (?:o|um))? (?:comando|script|atalho)|rod[ae]r?(?: (?:o|um))? (?:comando|script)|"
+    r"(?:le|ler|leia|fala|diz|mostra|manda)(?: (?:pra|para) mim)?(?: o)?(?: que)?(?: eu)? (?:copiei|selecionei|esta copiado|esta selecionado)|"
+    r".*area de transferencia)")
+
+
+def pedido_remoto_bloqueado(texto: str) -> str:
+    """Mensagem de recusa se o pedido do CELULAR controla teclado/energia/scripts/área de transferência; "" se pode."""
+    if os.environ.get("JARVIS_REMOTO_TUDO", "0") == "1":
+        return ""
+    try:
+        n = cmds.norm(texto or "")
+    except Exception:  # noqa: BLE001
+        return ""
+    if _RE_REMOTO_BLOQUEADO.match(n):
+        return "Por segurança, isso só pela voz, aqui no computador."
+    return ""
+
+
+def reiniciar_audio() -> bool:
+    """Reinicia o PortAudio (relê os dispositivos). Sem isto, um headset religado só voltava reiniciando o Jarvis.
+    Só com o FALA_LOCK livre (nenhuma fala/vigia de outra thread com stream aberto) e sem o vigia da fala ativo."""
+    if not FALA_LOCK.acquire(timeout=3.0):
+        info("Áudio: não reiniciei o PortAudio agora (uma fala está tocando).")
+        return False
+    try:
+        if not _VIGIA_FALA_TRAVA.acquire(timeout=1.5):
+            return False
+        try:
+            jarvis_chamada.fechar_sessao()
+            try:
+                sd.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                sd._terminate()  # noqa: SLF001
+            except Exception as exc:  # noqa: BLE001
+                info(f"Áudio: não consegui reiniciar o PortAudio ({type(exc).__name__}).")
+                return False
+            for _ in range(3):   # se a 1ª iniciação falhar, o PortAudio NÃO pode ficar desligado
+                try:
+                    sd._initialize()  # noqa: SLF001
+                    info("Áudio: 3 erros seguidos; reiniciei o PortAudio (lista de microfones e fones relida).")
+                    return True
+                except Exception:  # noqa: BLE001
+                    time.sleep(1.0)
+            info("Áudio: o PortAudio não voltou depois de reiniciar; tento de novo no próximo erro.")
+            return False
+        finally:
+            _VIGIA_FALA_TRAVA.release()
+    finally:
+        FALA_LOCK.release()
+
+
 def bip(freq: float = 880, dur: float = 0.12) -> None:
     from openjarvis.speech.voice_io import play_wav
 
@@ -765,7 +936,7 @@ def _onda_bip(notas: list, amp: float = 0.3, lead: float = 0.0) -> bytes:
 
 
 def _bip_sem_trava(freq: float, dur: float, play_wav) -> None:
-    play_wav(_onda_bip([(freq, dur)]), sample_rate=24000)
+    tocar_wav_com_prazo(play_wav, _onda_bip([(freq, dur)]), 24000, dur + 3.0)
 
 
 def bip_ouvindo() -> None:
@@ -774,7 +945,7 @@ def bip_ouvindo() -> None:
     from openjarvis.speech.voice_io import play_wav
 
     with FALA_LOCK:
-        play_wav(_onda_bip([(784, 0.14), (1175, 0.16)], amp=0.5, lead=0.18), sample_rate=24000)
+        tocar_wav_com_prazo(play_wav, _onda_bip([(784, 0.14), (1175, 0.16)], amp=0.5, lead=0.18), 24000, 4.0)
 
 
 def limpar_para_fala(texto: str) -> str:
@@ -930,7 +1101,8 @@ def vocabulario_atual() -> str:
 
 # o Whisper pequeno (que fala com o jogo aberto) ouve "play no vídeo" como "plano vídeo" (log de 10/11: a frase foi para a nuvem e levou 19 s)
 CORRECOES_PADRAO = {"plano vídeo": "play no vídeo", "plano video": "play no vídeo", "plei no vídeo": "play no vídeo", "plei no video": "play no vídeo",
-                    "pleino vídeo": "play no vídeo", "pleino video": "play no vídeo"}
+                    "pleino vídeo": "play no vídeo", "pleino video": "play no vídeo",
+                    "tela cheio": "tela cheia", "telacheia": "tela cheia", "tela cheira": "tela cheia"}   # só erros que não existem em frase normal ("la cheia"/"tela chega" corromperiam "a praia la cheia", "a tela chega a travar")
 
 
 def corrigir_fala(texto: str) -> str:
@@ -1172,6 +1344,9 @@ def tentar_comando(texto: str, ctx: "cmds.Contexto | None" = None) -> str | None
     return f"Não encontrei {bruto} no seu computador." if verbo_abrir else None
 
 
+MSG_SEM_RESPOSTA_EM_JOGO = "Não consegui responder agora, com o jogo aberto. Tente de novo ou use um comando."
+
+
 def _jogo_agora() -> bool:
     """Jogo aberto (ou "modo jogo" ligado)? Nesse caso a IA local NÃO interpreta pedidos: ela recarregaria na placa o modelo que o jogo precisa livre."""
     try:
@@ -1213,7 +1388,8 @@ def _ollama_em_execucao() -> bool:
     try:
         import psutil
 
-        return any((p.info["name"] or "").lower() == "ollama.exe" for p in psutil.process_iter(["name"]))
+        # o app da bandeja conta: com ele aberto e sem servidor (subindo, ou caído) abrir outro app seria uma 2ª janela do Ollama
+        return any((p.info["name"] or "").lower() in ("ollama.exe", "ollama app.exe") for p in psutil.process_iter(["name"]))
     except Exception:  # noqa: BLE001
         return False
 
@@ -1244,11 +1420,18 @@ _TRAVA_OLLAMA = threading.RLock()   # o vigia e o reinício por GPU nunca mexem 
 def iniciar_ollama() -> bool:
     """Sobe o `ollama serve` escondido, se nenhum estiver rodando. True se tentou subir."""
     with _TRAVA_OLLAMA:
-        if _ollama_em_execucao() or ollama_sendo_atualizado():
+        if jarvis_par.encerrando() or _ollama_em_execucao() or ollama_sendo_atualizado():
             return False
         exe = shutil.which("ollama") or str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe")
         if not Path(exe).exists():
             return False
+        app = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama app.exe"
+        if jarvis_par.ativo() and app.exists() and not _jogo_agora():
+            # 21/12: abrir o Jarvis abre o Ollama do mesmo jeito que o Gian o abriria (o app, com o ícone dele): assim "sair" pelo ícone do Ollama
+            # fecha o Jarvis junto (jarvis_par). Com jogo aberto continua o `serve` escondido (nada de janela nova).
+            info("Ollama parado; abrindo o aplicativo do Ollama...")
+            jarvis_par.abrir_app(str(app), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)   # minimizado
+            return True
         info("Ollama parado; iniciando 'ollama serve'...")
         subprocess.Popen([exe, "serve"], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
@@ -1268,7 +1451,9 @@ def _alvos_ollama(processos) -> tuple[list, bool]:
         if nome == "ollama app.exe":
             alvos.append(p)
             tinha_app = True
-        elif nome == "llama-server.exe" or (nome == "ollama.exe" and "serve" in args[1:]):
+        elif nome == "ollama.exe" and "serve" in args[1:]:
+            alvos.append(p)
+        elif nome == "llama-server.exe" and jarvis_par._e_do_ollama(p):   # noqa: SLF001 (o de outro programa, como o LM Studio, nunca)
             alvos.append(p)
     return alvos, tinha_app
 
@@ -1281,10 +1466,11 @@ def reiniciar_ollama_para_gpu() -> bool:
 
 
 def _reiniciar_ollama_travado() -> bool:
-    if ollama_sendo_atualizado():
+    if ollama_sendo_atualizado() or jarvis_par.encerrando():
         return False
     import psutil
 
+    jarvis_par.pausar(180.0)   # o Ollama vai sumir de propósito por alguns segundos: o vigia do par não pode achar que o Gian o fechou
     alvos, tinha_app = _alvos_ollama(psutil.process_iter(["name", "cmdline"]))
     for p in alvos:
         try:
@@ -1299,9 +1485,8 @@ def _reiniciar_ollama_travado() -> bool:
             pass
     psutil.wait_procs(vivos, timeout=5)
     app = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama app.exe"
-    if tinha_app and app.exists():
-        subprocess.Popen([str(app)], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    if tinha_app and app.exists() and not _jogo_agora():   # com jogo aberto nada de janela nova: volta só o `serve` escondido
+        jarvis_par.abrir_app(str(app), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     else:
         iniciar_ollama()
     fim = time.time() + 60
@@ -1353,13 +1538,16 @@ def vigiar_ollama() -> None:
     falhas = 0
     while True:
         time.sleep(45)
-        if ollama_no_ar():
-            falhas = 0
-            continue
-        falhas += 1
-        if falhas >= 2:
-            iniciar_ollama()
-            falhas = 0
+        try:   # 22/12: uma exceção aqui matava o vigia para sempre (sem log)
+            if ollama_no_ar():
+                falhas = 0
+                continue
+            falhas += 1
+            if falhas >= 2:
+                iniciar_ollama()
+                falhas = 0
+        except Exception as exc:  # noqa: BLE001 (o vigia nunca morre)
+            info(f"Vigia do Ollama: {type(exc).__name__}: {exc}")
 
 
 def ligar_motor(jarvis, bandeja: Bandeja) -> None:
@@ -1376,9 +1564,13 @@ def ligar_motor(jarvis, bandeja: Bandeja) -> None:
             if time.time() - inicio > 300:
                 raise RuntimeError(f"Ollama não respondeu em 5 minutos: {exc}") from exc
             bandeja.set("aguardando Ollama")
+            jarvis_instancia.sinal_de_vida()   # esperar o Ollama (até 5 min) é progresso, não travamento
             if not tentou_abrir:
                 tentou_abrir = True
-                iniciar_ollama()
+                try:
+                    iniciar_ollama()
+                except Exception as erro:  # noqa: BLE001 (segue esperando o Ollama subir sozinho)
+                    info(f"Não consegui abrir o Ollama: {type(erro).__name__}: {erro}")
             time.sleep(5)
 
 
@@ -1446,9 +1638,26 @@ def main() -> int:
         except Exception:
             pass
 
+    try:   # 30/11: cadeia de um Jarvis que morreu (launcher preso) é limpa antes de tudo
+        jarvis_instancia.limpar_orfaos(info)
+    except Exception:  # noqa: BLE001
+        pass
     if not instancia_unica():
-        info("O Jarvis já está rodando (veja o ícone perto do relógio).")
-        return 0
+        try:
+            acao, dono = jarvis_instancia.resolver(info)
+        except Exception:  # noqa: BLE001
+            acao, dono = "avisou", {}
+        if acao == "avisou":
+            info(f"O Jarvis já está aberto ({jarvis_instancia.descricao(dono) or 'veja o ícone perto do relógio'}). Não abro outro.")
+            return 0
+        info("O Jarvis anterior estava travado: encerrei e assumi.")
+        if not instancia_unica():
+            info("Não consegui assumir: o Jarvis anterior ainda segura o microfone.")
+            return 0
+    jarvis_instancia.registrar()
+    jarvis_chamada.VIDA["fn"] = jarvis_instancia.sinal_de_vida   # 22/12: o batimento só renova se o laço principal andar
+    if jarvis_par.ativo():
+        jarvis_par.minimizar_app_recente()   # o Ollama aberto pelo atalho ao mesmo tempo que o Jarvis: a janela dele não fica na frente
 
     bandeja = Bandeja(modo_bandeja)
     bandeja.hud = jarvis_hud.Hud(os.environ.get("JARVIS_HUD", "1") != "0")
@@ -1464,6 +1673,7 @@ def main() -> int:
                       no_color=modo_bandeja, width=120)
     try:
         info("Carregando o OpenJarvis (modelo, voz e ouvido)...")
+        jarvis_instancia.sinal_de_vida()
         jarvis = Jarvis()
         cfg = jarvis.config
         sessao = VoiceSession(cfg)
@@ -1484,6 +1694,7 @@ def main() -> int:
             prompt=VOCABULARIO_STT, modelo=STT_MODELO, device=STT_DEVICE,
             jogo_aberto=jarvis_hud.jogo_aberto, arquivo_log=ARQUIVO_JARVIS_LOG, info=info,
             jogo_gpu=os.environ.get("JARVIS_STT_JOGO", "gpu").strip().lower() != "cpu")
+        jarvis_instancia.sinal_de_vida()   # 22/12: cada etapa da partida conta como progresso (boot lento não vira "travado")
         try:
             transcritor.carregar()  # uma vez só, aqui; os comandos reaproveitam o modelo
         except Exception as exc:
@@ -1491,16 +1702,29 @@ def main() -> int:
             transcritor = None
             ajustar_vocabulario(stt)
         modelo_ia = cfg.intelligence.default_model
+
+        def modelo_do_momento() -> str:
+            """Em jogo (ou modo jogo) o modelo de 9 GB NÃO pode voltar à placa: 14/11 uma conversa simples o carregou com o Rainbow Six aberto e
+            travou o PC por ~70 s. Em jogo qualquer pedido ao modelo usa o leve (2,7 GB)."""
+            return jarvis_agente.MODELO_LEVE if _jogo_agora() else modelo_ia
+
         ligar_motor(jarvis, bandeja)
         motor = jarvis._engine  # noqa: SLF001
+        jarvis_instancia.sinal_de_vida()
         wakeword = carregar_wakeword()
+        jarvis_instancia.sinal_de_vida()
         voz_kokoro = carregar_voz_nova()
+        jarvis_instancia.sinal_de_vida()
         info(f"{len(apps_instalados())} programas do Menu Iniciar disponíveis por voz.")
         # um app do Menu Iniciar com o mesmo nome tem prioridade sobre um jogo parecido
         cmds.jarvis_otimizar.APP_EXISTE = lambda alvo: _norm(alvo) in apps_instalados()
     except Exception as exc:
         info(f"ERRO ao iniciar: {exc}")
         bandeja.set("erro (veja o log)")
+        try:   # 22/12: antes o batimento seguia 1 h dizendo "saudável" e o atalho só mostrava "já está aberto". O arquivo FICA (com o PID):
+            jarvis_instancia.parar_batimento()   # em ~90 s vira "travado" e o atalho encerra este processo e abre outro
+        except Exception:  # noqa: BLE001
+            pass
         if modo_bandeja:
             time.sleep(3600)  # mantém o ícone vermelho para o usuário ver
         return 1
@@ -1535,7 +1759,8 @@ def main() -> int:
                 pass
 
         if len(texto) > LIMITE_PEDACO_FALA:   # texto longo (leitura da seleção): fala por pedaços, o 1º começa logo
-            falar_em_pedacos(texto, voz_kokoro.gerar, tocar_amostras, PARAR_FALA, mostrar)
+            PARAR_FALA.clear()   # zera UMA vez no começo; entre pedaços um "para" (voz ou celular) fica valendo
+            falar_em_pedacos(texto, voz_kokoro.gerar, lambda a, s: tocar_amostras(a, s, limpar=False), PARAR_FALA, mostrar)
             return True
         amostras, sr = voz_kokoro.gerar(texto)
         mostrar(amostras, sr)
@@ -1558,7 +1783,8 @@ def main() -> int:
             bandeja.hud.falando(jarvis_hud.envelope(resultado.audio))
         except Exception:
             pass
-        play_wav(resultado.audio, sample_rate=resultado.sample_rate)
+        tocar_wav_com_prazo(play_wav, resultado.audio, resultado.sample_rate,
+                            _duracao_wav(resultado.audio, resultado.sample_rate) + 5.0)
         return True
 
     def falar(texto: str) -> None:
@@ -1583,6 +1809,8 @@ def main() -> int:
                     console.print(f"Voz com efeito falhou ({_terminal_safe_text(exc)}); usando a voz normal.")
                 speak(texto, console, sessao)
             finally:
+                if threading.current_thread() is threading.main_thread():   # fala de timer/lembrete/celular (outra thread) NÃO conta: "para" depois dela é pausar a música
+                    cmds.FALA_RECENTE["fim"] = time.time()   # ("Parar" logo depois disto é para o Jarvis se calar, não para pausar a música)
                 # Timer/lembrete/celular falam de OUTRA thread e o laço principal não volta a mexer no indicador: em 03/11 o timer falou
                 # às 22:19 e o ícone ficou em "falando" por 14 min (parecia travado). Só desfaz se ninguém mudou o estado nesse meio-tempo.
                 if threading.current_thread() is not threading.main_thread() and bandeja.estado == "falando":
@@ -1629,7 +1857,8 @@ def main() -> int:
             resto = jarvis_chamada.esperar(
                 transcrever_chamada, jogo_aberto=jarvis_hud.jogo_aberto, pausado=pausado_agora,
                 ganho=lambda: GANHO, ao_acordar=registrar_chamada, info=info, sinal=bandeja.hud.sinal,
-                depurar=depurar_chamada)
+                depurar=depurar_chamada, continuar_em_jogo=VOZ_EM_JOGO, manter_aberto=True,
+                ao_ruido=lambda nivel: notificar("Jarvis não consegue te ouvir", f"O microfone está com ruído muito alto (nível {nivel}). Verifique o headset: desligue e ligue, troque a porta USB ou veja a bateria."))
             if resto is not None:
                 return resto
             info("Jogo aberto: a escuta por voz parou; uso o detector \"Hey Jarvis\" enquanto durar a partida.")
@@ -1637,11 +1866,66 @@ def main() -> int:
         esperar_hey_jarvis(wakeword, confirmar_chamada)
         return ""
 
+    def gravar_fala_agora(espera: float, silencio: float, usar_sessao: bool = False, descartar: int = 2) -> bytes | None:
+        """Grava o que você fala com o limite adaptativo (jarvis_chamada.gravar_fala). None = ninguém falou. Com usar_sessao, continua no MESMO
+        microfone que acabou de ouvir o "Jarvis" (nada do que você disse logo depois do nome se perde). Se o microfone não abrir desse jeito,
+        cai no gravador do OpenJarvis (limite fixo), como era antes."""
+        sessao = jarvis_chamada.tomar_sessao() if usar_sessao else None
+        if not usar_sessao:
+            jarvis_chamada.fechar_sessao()   # sessão esquecida de uma chamada anterior
+        try:
+            import queue as _q
+            parar = threading.Event()
+            if sessao is not None:
+                fila = sessao[0]
+            else:
+                fila = _q.Queue()
+
+            def fonte():
+                while not parar.is_set():
+                    jarvis_instancia.sinal_de_vida()
+                    try:
+                        yield fila.get(timeout=2.0)
+                    except _q.Empty:
+                        return   # microfone parou de entregar áudio: encerra a gravação
+
+            def gravar() -> bytes | None:
+                try:
+                    return jarvis_chamada.gravar_fala(fonte(), espera_inicio=espera, silencio_fim=silencio, ganho=lambda: GANHO, descartar=descartar,
+                                                      piso_inicial=jarvis_chamada._MEMORIA["piso"], sinal=bandeja.hud.sinal)  # noqa: SLF001
+                finally:
+                    parar.set()
+
+            if sessao is not None:
+                try:
+                    return gravar()
+                finally:
+                    jarvis_chamada.fechar_sessao()
+            with sd.InputStream(samplerate=TAXA, channels=1, dtype="int16", blocksize=BLOCO,
+                                callback=lambda indata, frames, tempo, status: fila.put(indata[:, 0].copy())):
+                return gravar()
+        except Exception as exc:  # noqa: BLE001
+            jarvis_chamada.fechar_sessao()
+            info(f"Gravação adaptativa indisponível ({type(exc).__name__}); uso o gravador padrão.")
+            return record_until_silence(silence_seconds=silencio, startup_silence_seconds=espera)
+
+    def sinalizar_ouvindo(direto: str) -> bool:
+        """O bipe de "estou ouvindo". Devolve True se PULOU o bipe porque você já estava falando (a gravação então não descarta o começo)."""
+        if not direto and MODO_ATIVACAO == "voz" and jarvis_chamada.sessao_aberta() and jarvis_chamada.ja_esta_falando(lambda: GANHO):
+            info("Já está falando depois do nome: sem bipe, gravo direto.")
+            return True
+        bip_ouvindo()
+        if not direto and jarvis_chamada.sessao_aberta():
+            jarvis_chamada.esvaziar_fila()   # o bipe (e o silêncio antes dele) não são fala
+        return False
+
     def ouvir() -> str:
         """Grava e transcreve (usado nas confirmações por voz)."""
         bandeja.set("ouvindo")
         try:
-            audio = record_until_silence()
+            audio = gravar_fala_agora(ESPERA_PRIMEIRA, PAUSA_FIM_FALA)
+            if audio is None:
+                return ""
             return transcrever_audio(audio)
         except Exception as exc:
             console.print(f"Erro ao ouvir: {_terminal_safe_text(exc)}")
@@ -1655,7 +1939,7 @@ def main() -> int:
         msgs = [Message(role=Role.SYSTEM, content=f"{base} {cmds.data_hora_prompt()} {instrucao}".strip()),
                 Message(role=Role.USER, content=pergunta)]
         limite = cfg.intelligence.max_tokens
-        r = gerar_com_prazo(motor, msgs, modelo_ia,
+        r = gerar_com_prazo(motor, msgs, modelo_do_momento(),
                             cfg.intelligence.temperature if temperatura is None else temperatura,
                             max_tokens or (max(limite, 1024) if longo else limite),
                             TIMEOUT_CONVERSA if longo else TIMEOUT_MODELO_CURTO)
@@ -1671,6 +1955,9 @@ def main() -> int:
     ctx = cmds.Contexto(falar=falar, ouvir=ouvir, llm=llm, bip=bip, notificar=notificar)
     cmds.iniciar(ctx)
     threading.Thread(target=vigiar_ollama, name="vigia-ollama", daemon=True).start()
+    if jarvis_par.ativo():   # 21/12: o Ollama fechado fecha o Jarvis (JARVIS_PAR_OLLAMA=0 desliga)
+        threading.Thread(target=jarvis_par.vigiar, kwargs={"ao_fechar": lambda: bandeja._sair(None, None), "info": info,   # noqa: SLF001
+                                                           "ocupado": ollama_sendo_atualizado}, name="vigia-par-ollama", daemon=True).start()
 
     def log_agente(msg: str) -> None:
         info(msg)
@@ -1681,14 +1968,14 @@ def main() -> int:
     agente = jarvis_agente.Agente(
         executar=lambda c: jarvis_agente.executar_comando(c, jarvis_remoto.ctx_da_vez(ctx), lambda x: tentar_comando(x, jarvis_remoto.ctx_da_vez(ctx)),
                                                           log_agente, agente.fala_atual),
-        pesquisar=lambda p: jarvis_agente.pesquisar_na_web(p, jarvis_remoto.ctx_da_vez(ctx), log_agente),
+        pesquisar=lambda p: jarvis_agente.pesquisar_na_web(p, jarvis_remoto.ctx_da_vez(ctx), log_agente, agente.fala_atual),
         jogo_aberto=jarvis_hud.jogo_aberto, log=log_agente, reiniciar_ollama=reiniciar_ollama_para_gpu)
     bandeja.agente = agente
 
     def aplicar_modo_jogo_agora() -> None:
         """"Modo jogo"/"modo normal" (voz ou menu): o modelo do agente E o Whisper saem da placa (ou voltam) já, cada um na sua thread
         (o Whisper antes só trocava na próxima fala, e o Whisper grande segurava ~1,9 GB de VRAM o tempo todo)."""
-        threading.Thread(target=agente._ciclo_quente, name="modo-jogo-agente", daemon=True).start()  # noqa: SLF001
+        threading.Thread(target=agente._ciclo_quente, args=(True,), name="modo-jogo-agente", daemon=True).start()  # noqa: SLF001
         if transcritor is not None:
             threading.Thread(target=trocar_whisper_agora, args=(transcritor,), name="modo-jogo-whisper", daemon=True).start()
 
@@ -1703,7 +1990,16 @@ def main() -> int:
 
     def responder_remoto(texto: str, ctx_r) -> str:
         """Pedido vindo do celular: os mesmos comandos de voz e, se nenhum servir, o agente/conversa (como no microfone)."""
-        feito = interpretar(texto, ctx_r)
+        recusa = pedido_remoto_bloqueado(texto)
+        if recusa:
+            info("Celular: pedido recusado por segurança (digitar/teclas/desligar/executar/área de transferência).")
+            return recusa
+        cmds.nova_rodada()
+        try:
+            feito = interpretar(texto, ctx_r)
+        except cmds.BloqueadoNoCelular:
+            info("Celular: ação recusada por segurança (só pela voz no PC).")
+            return cmds.MSG_SO_NO_PC
         if feito is not None:
             cmds.registrar_troca(texto, feito)
             return feito
@@ -1716,7 +2012,7 @@ def main() -> int:
                 log_agente(f"Agente (celular): falhou ({type(exc).__name__}); uso a conversa simples.")
         if resposta is None:
             msgs = [Message(role=Role.SYSTEM, content=f"{sistema} {cmds.data_hora_prompt()} {cmds.memoria_prompt()}"), Message(role=Role.USER, content=texto)]
-            resultado = gerar_com_prazo(motor, msgs, modelo_ia, cfg.intelligence.temperature, cfg.intelligence.max_tokens, TIMEOUT_CONVERSA)
+            resultado = gerar_com_prazo(motor, msgs, modelo_do_momento(), cfg.intelligence.temperature, cfg.intelligence.max_tokens, TIMEOUT_CONVERSA)
             resposta = (resultado.get("content") or "").strip()
         return limpar_para_fala(re.sub(r"<think>.*?</think>", "", resposta, flags=re.S).strip()) or "Não sei responder isso."
 
@@ -1732,24 +2028,44 @@ def main() -> int:
     if agente.ligado:
         threading.Thread(target=agente.iniciar, name="agente-partida", daemon=True).start()
 
+    def _iniciar_aprendizado() -> None:
+        """Semente inicial (uma vez), limpeza de traces velhos, releitura dos traces e espelho SOUL/USER/MEMORY.md do OpenJarvis."""
+        try:
+            r = jarvis_aprender.semear(jarvis_extras.validar_para_aprendizado, jarvis_extras.existentes_para_aprendizado)
+            if not r.get("ja_feita"):
+                log_agente(f"Aprendizado: semente inicial aplicada ({r['novos']} frases novas; {r['pulados']} puladas por já existirem).")
+            jarvis_traces.purgar()
+            jarvis_aprender.minerar(jarvis_extras.validar_para_aprendizado, jarvis_extras.existentes_para_aprendizado)
+            jarvis_extras.espelhar_persona()
+        except Exception as exc:  # noqa: BLE001 (o aprendizado nunca atrapalha a partida)
+            log_agente(f"Aprendizado: não iniciou ({type(exc).__name__}: {_terminal_safe_text(exc)}).")
+    threading.Thread(target=_iniciar_aprendizado, name="aprendizado-partida", daemon=True).start()
+
     console.print("\nPronto! Diga " + ("\"Jarvis\" (ou \"Jarvis, abre o chrome\" de uma vez). " if MODO_ATIVACAO == "voz"
                                   else "\"Hey Jarvis\" (pronúncia em inglês: rêi djárvis). ")
                   + ("Use o ícone perto do relógio para pausar ou sair.\n" if modo_bandeja
                      else "Ctrl+C para sair.\n"))
-    falar("Pronto. É só me chamar.")
+    try:   # 22/12: sem voz nenhuma (dispositivo de saída sumiu) o Jarvis não cai na partida: segue ouvindo
+        falar("Pronto. É só me chamar.")
+    except Exception as exc:  # noqa: BLE001
+        info(f"Não consegui falar o \"Pronto\" ({type(exc).__name__}); sigo ouvindo.")
 
     seguir = False
     chamadas_no_meio = 0
     seguidas = 0  # retomadas sem "Hey Jarvis" desde a última vez que me chamaram
+    erros_seguidos = 0   # 22/12: erros seguidos do laço (microfone); no 3º o PortAudio é reiniciado
     while True:
+        jarvis_instancia.sinal_de_vida()
         try:
             direto = ""
+            pulou_bipe = False
             if not seguir:
                 seguidas = 0
                 bandeja.set("pausado" if PAUSADO.is_set() else "aguardando")
                 console.print("Aguardando \"Jarvis\"..." if MODO_ATIVACAO == "voz" else "Aguardando \"Hey Jarvis\"...")
                 direto = aguardar_chamada()
-                bip_ouvindo()
+                erros_seguidos = 0   # o microfone funcionou: os erros "seguidos" recomeçam do zero
+                pulou_bipe = sinalizar_ouvindo(direto)
             else:
                 seguidas += 1
             bandeja.set("ouvindo")
@@ -1759,22 +2075,26 @@ def main() -> int:
             if direto:   # "Jarvis, abre o chrome" dito de uma vez: o comando já veio junto com o nome
                 texto, t_gravou = direto, time.time()
             else:
-                audio = (record_until_silence(silence_seconds=PAUSA_FIM_FALA, startup_silence_seconds=ESPERA_SEGUIDA) if seguir
-                         else record_until_silence(silence_seconds=PAUSA_FIM_FALA))
+                audio = gravar_fala_agora(ESPERA_SEGUIDA if seguir else ESPERA_PRIMEIRA, PAUSA_FIM_FALA, usar_sessao=not seguir,
+                                          descartar=0 if (not seguir and pulou_bipe) else 2)
                 t_gravou = time.time()
                 try:
-                    texto = transcrever_audio(audio)
+                    texto = transcrever_audio(audio) if audio is not None else ""   # ninguém falou: nada para transcrever
                 except Exception as exc:
                     console.print(f"Erro ao transcrever: {_terminal_safe_text(exc)}")
                     texto = ""
             t_transcreveu = time.time()
             if len(texto) < 2:
+                if not seguir and not direto:   # 22/12: o log não dizia por que a chamada não virou comando
+                    info("Chamada sem comando: " + ("ninguém falou depois do nome." if audio is None else
+                                                    f"gravei {t_gravou - t_inicio:.1f} s, mas o Whisper não entendeu nada."))
                 if not seguir:
                     bip(440)
                 seguir = False
                 continue
 
             console.print(f"Você: {_terminal_safe_text(texto)}")
+            erros_seguidos = 0
             jarvis_remoto.registrar("voce", texto, origem="pc")
             if eh_so_chamada(texto) and chamadas_no_meio < 3:
                 # disse "Hey Jarvis" durante a continuação: é uma chamada, não uma pergunta ao modelo
@@ -1784,6 +2104,11 @@ def main() -> int:
                 seguir, seguidas = True, max(0, seguidas - 1)
                 continue
             chamadas_no_meio = 0
+            if quer_fechar_tudo(texto):
+                info("Pedido por voz: fechar o Jarvis e o Ollama.")
+                falar("Fechando o Jarvis e o Ollama. Até mais, senhor.")
+                bandeja._sair(None, None)   # noqa: SLF001 (fecha o Ollama e termina o processo)
+                return 0
             if quer_sair(texto):
                 if modo_bandeja:
                     PAUSADO.set()
@@ -1793,6 +2118,14 @@ def main() -> int:
                 falar("Até mais!")
                 return 0
 
+            try:   # "não, errado" logo depois de uma resposta corrige a rodada anterior (aprendizado); sim/não de pergunta pendente não conta
+                if not jarvis_extras._PENDENTE.get("tipo"):   # noqa: SLF001
+                    _sinal = jarvis_traces.sinal_do_usuario(texto)
+                    if _sinal:
+                        log_agente(f"Aprendizado: entendi como {_sinal} da resposta anterior.")
+            except Exception:  # noqa: BLE001
+                pass
+            cmds.nova_rodada()   # 30/11: confirmações e falhas do agente contam POR PEDIDO (uma pergunta só; depois de um "não", para)
             _marca_antes = cmds.marca_privada()
             try:
                 feito = interpretar(texto, ctx)
@@ -1824,13 +2157,28 @@ def main() -> int:
             resposta = None
             if agente.disponivel():
                 # etapa 3: o nanobot conversa e usa as ferramentas; qualquer falha cai na conversa simples abaixo
+                _marca_ag = cmds.marca_privada()
+                jarvis_traces.iniciar_rodada()
                 try:
                     with jarvis_remoto.LOCK_AGENTE:   # voz e celular não conversam com o agente ao mesmo tempo
                         r_agente = agente.perguntar(texto)
                     resposta = r_agente.texto
                     log_agente(jarvis_agente.linha_de_log(r_agente))
+                    try:   # trace local da rodada (nada com jogo aberto, texto privado, WhatsApp ou dado sensível) + reaprendizado em segundo plano
+                        if jarvis_traces.fechar_rodada(texto, resposta, acoes_ok=r_agente.acoes_ok, negativa=r_agente.negativa, preset=r_agente.preset,
+                                                       modelo=r_agente.modelo, segundos=r_agente.segundos, privado=cmds.ficou_privado(_marca_ag),
+                                                       jogo=bool(_jogo_agora())):
+                            jarvis_aprender.depois_da_rodada(jarvis_extras.validar_para_aprendizado, jarvis_extras.existentes_para_aprendizado, log_agente)
+                    except Exception:  # noqa: BLE001
+                        pass
                 except Exception as exc:
                     log_agente(f"Agente: falhou ({type(exc).__name__}: {_terminal_safe_text(exc)}); uso a conversa simples.")
+            if resposta is None and _jogo_agora():
+                # a nuvem e o modelo leve não responderam e há jogo aberto: NÃO cai no modelo grande (ele travou o PC em 14/11)
+                console.print("Jarvis: (com jogo aberto, sem resposta da nuvem nem do modelo leve)\n")
+                falar(MSG_SEM_RESPOSTA_EM_JOGO)
+                seguir = pode_seguir(seguidas)
+                continue
             if resposta is None and not garantir_ollama_agora():
                 falar("O modelo local está fora do ar. Já tentei reiniciar; tente de novo em um minuto.")
                 seguir = False
@@ -1839,7 +2187,7 @@ def main() -> int:
                 mensagens = [Message(role=Role.SYSTEM, content=f"{sistema} {cmds.data_hora_prompt()} {cmds.memoria_prompt()} {cmds.contexto_recente_prompt()} {cmds.lembretes_prompt()}"), *historico,
                              Message(role=Role.USER, content=texto)]
                 try:
-                    resultado = gerar_com_prazo(motor, mensagens, modelo_ia, cfg.intelligence.temperature,
+                    resultado = gerar_com_prazo(motor, mensagens, modelo_do_momento(), cfg.intelligence.temperature,
                                                 cfg.intelligence.max_tokens, TIMEOUT_CONVERSA)
                     resposta = (resultado.get("content") or "").strip()
                 except Exception as exc:
@@ -1854,13 +2202,24 @@ def main() -> int:
                           Message(role=Role.ASSISTANT, content=resposta)]
             historico = historico[-2 * MAX_TURNOS_HISTORICO:]
             falar(limpar_para_fala(resposta) or "Não sei responder isso.")
-            seguir = pode_seguir(seguidas)
+            _pergunta = jarvis_extras.pergunta_pos()   # "Quer que eu guarde que X quer dizer Y?": depois da resposta, o Gian diz sim ou não
+            if _pergunta:
+                falar(_pergunta)
+                seguir = CONVERSA_SEGUIDA and seguidas <= MAX_SEGUIDAS   # uma rodada a mais que o normal, só para responder sim/não; nunca ilimitado
+            else:
+                seguir = pode_seguir(seguidas)
         except KeyboardInterrupt:
+            jarvis_chamada.fechar_sessao()
             raise
         except Exception as exc:  # microfone desconectado etc.: não morre
+            jarvis_chamada.fechar_sessao()   # um erro entre o "Jarvis" e a gravação (ex.: o bipe) não deixa o microfone aberto
             console.print(f"Erro: {_terminal_safe_text(exc)}")
             bandeja.set("erro (tentando de novo)")
             seguir = False
+            erros_seguidos += 1
+            if erros_seguidos >= 3:   # 22/12: headset trocado de porta/religado: o PortAudio guarda a lista velha de dispositivos
+                erros_seguidos = 0
+                reiniciar_audio()
             time.sleep(5)
 
 

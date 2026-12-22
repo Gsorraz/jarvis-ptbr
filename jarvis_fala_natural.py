@@ -353,7 +353,7 @@ def _montar(nome: str, falas: Iterable, usar_ia: Callable[[], bool] | None, http
 
 
 # ------------------------------------------------------------------------------------------------ texto copiado/selecionado (22/12)
-# O Gian manda ler uma conversa copiada ("[10:33, 22/12/2026] Lucas Teste: hj foi o patrick") e o Jarvis lia "hj", "nao", "ach oque" como estavam.
+# O Gian manda ler uma conversa copiada ("[10:33, 22/12/2026] Lucas Teste: hj foi o joao") e o Jarvis lia "hj", "nao", "ach oque" como estavam.
 # Aqui NÃO se resume nem se muda o sentido: o modelo só conserta o que atrapalha a voz (acentos, abreviações, risadas, letras coladas, pontuação).
 LIMITE_TEXTO_IA = 3000         # texto maior que isto: só as regras (a IA levaria quase um minuto antes da primeira palavra)
 TAMANHO_BLOCO_IA = 650         # caracteres por pedido ao modelo (blocos pequenos = resposta rápida e fácil de conferir)

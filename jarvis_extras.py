@@ -16,6 +16,7 @@ import difflib
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -243,6 +244,113 @@ def _selecao(f: Fala, ctx: Contexto) -> str | None:
     return resposta
 
 
+# ------------------------------------------------------------------ "valida se isso que eu selecionei é verdade": pesquisa na internet e dá o veredito
+# 23/11: o Gian disse "Pesquisa isso que eu selecionei, valida se é verdadeiro ou não." e o Jarvis pesquisou a FRASE na internet (resposta: o que é
+# "verdade" em filosofia). O texto selecionado nunca foi lido. Agora: lê a seleção (ou o que foi copiado), pesquisa a afirmação, e o Gemini/modelo
+# local julga SÓ com os resultados: "É verdadeiro / É falso / É parcialmente verdadeiro / Não consegui confirmar" + uma explicação curta.
+_RE_CHECAR_VERDADE = re.compile(r"\b(?:verdade|verdadeir[oa]s?|falso|falsa|mentira|fake(?: news)?|boato|confiavel|procede|e real|real ou)\b")   # ("certo/correto" são genéricos: "confere se o arquivo está correto" não é isto)
+_RE_CHECAR_ALVO = re.compile(r"\b(?:selec\w*|copiei|copiad[oa]|isso|esse|essa|este|esta|texto|noticia|informacao|frase|afirmacao|materia|post|trecho)\b")
+_RE_CHECAR_VERBO = re.compile(r"\b(?:valid\w*|confer\w*|verific\w*|check\w*|checa\w*|confirm\w*|ve se|ver se|descobr\w*|analis\w*|sera que)\b")
+_RE_CHECAR_SELECAO = re.compile(r"\b(?:selec\w*|copiei|copiad[oa])\b")   # "pesquisa/procura" só valem junto de "selecionei/copiei" (senão é uma busca comum)
+_INSTR_VERIFICAR = ("Você verifica fatos. Julgue a AFIRMAÇÃO do usuário usando SOMENTE os resultados da pesquisa abaixo. Comece com uma destas expressões: "
+                    "\"É verdadeiro.\", \"É falso.\", \"É parcialmente verdadeiro.\" ou \"Não consegui confirmar.\" e explique em até duas frases curtas o porquê, "
+                    "citando o veículo ou a data quando houver. Se os resultados forem contraditórios, ou não tratarem do assunto, diga \"Não consegui confirmar.\". "
+                    "Não invente nada que não esteja nos resultados. Português do Brasil, sem markdown, sem listas e sem ler endereços de sites.")
+MAX_AFIRMACAO = 500   # o que sai para a internet/nuvem: no máximo isto
+MIN_AFIRMACAO = 15
+_PROCESSOS_PRIVADOS = ("whatsapp", "telegram", "signal")
+
+
+def consulta_da_afirmacao(texto: str, limite: int = 200) -> str:
+    """O começo do texto como consulta de busca: frases inteiras até `limite` caracteres, sem links nem aspas."""
+    limpo = re.sub(r"\s+", " ", re.sub(r"https?://\S+", " ", texto or "")).strip().strip("\"'“”‘’")
+    saida = ""
+    for fr in re.split(r"(?<=[.!?])\s+", limpo):
+        if saida and len(saida) + 1 + len(fr) > limite:
+            break
+        saida = f"{saida} {fr}".strip()
+    if len(saida) > limite:
+        saida = saida[:limite].rsplit(" ", 1)[0]
+    return saida
+
+
+def _pede_verificar(f: Fala) -> bool:
+    t = f.t
+    if len(t.split()) > 20 or not _RE_CHECAR_VERDADE.search(t) or not _RE_CHECAR_ALVO.search(t):
+        return False
+    return bool(_RE_CHECAR_SELECAO.search(t) or _RE_CHECAR_VERBO.search(t))
+
+
+def _verificar_texto(f: Fala, ctx: Contexto) -> str | None:
+    """"Valida se isso que eu selecionei é verdade" / "confere se o que eu copiei é fake news": pesquisa na internet e responde com o veredito."""
+    if not _pede_verificar(f):
+        return None
+    t = f.t
+    _h, _tit, nome = _janela_da_frente()
+    if any(p in (nome or "") or p in (_tit or "").lower() for p in _PROCESSOS_PRIVADOS):   # processo OU título: o WhatsApp Web é "chrome" com "WhatsApp" no título
+        return "Não verifico mensagens de conversa na internet: isso mandaria o texto delas para fora."
+    if re.search(r"\b(?:copiei|copiad[oa]|area de transferencia)\b", t):
+        texto = c.ler_area()
+    else:
+        if nome in ("firefox", "waterfox"):
+            return "Eu não mexo no Firefox. Copie o texto e diga: valida se o que eu copiei é verdade."
+        if not c.guarda_jogo(ctx, "copiar o texto selecionado"):
+            return "Ok, não copiei."
+        texto = _copiar_selecionado(nome)
+        if not texto:
+            return "Não vi nenhum texto selecionado. Selecione o trecho com o mouse e peça de novo."
+    texto = re.sub(r"\s+", " ", texto or "").strip()
+    if len(texto) < MIN_AFIRMACAO:
+        return "O texto é curto demais para eu verificar."
+    c.marcar_privado()   # o texto do Gian (e o que eu falo sobre ele) fica fora do log
+    if c._RE_DADO_SENSIVEL.search(c.norm(texto)) or c._RE_DADO_SENSIVEL.search(c.norm(_tit or "")):
+        return "Esse texto parece ter dado pessoal ou sensível; não mando ele para a internet."
+    try:
+        import jarvis_resumo_nuvem as rn
+        afirmacao = rn.limpar_trechos(texto)[:MAX_AFIRMACAO]   # CPF, e-mail, telefone... nunca saem do PC
+    except Exception:  # noqa: BLE001
+        afirmacao = texto[:MAX_AFIRMACAO]
+    consulta = consulta_da_afirmacao(afirmacao)
+    achados: list = []
+    vistos: set = set()
+    for noticias in (False, True):
+        try:
+            for r in c.pesquisar_web(consulta, noticias, 5):
+                chave = r.get("href") or r.get("url") or r.get("title")
+                if chave not in vistos:
+                    vistos.add(chave)
+                    achados.append(r)
+        except ImportError:
+            return "A pesquisa na internet precisa do pacote ddgs, que ainda não está instalado."
+        except Exception as exc:  # noqa: BLE001
+            c.log(f"Verificar texto: busca falhou (notícias={noticias}): {exc}")
+    if not achados:
+        return "Não achei nada na internet sobre isso, então não consigo confirmar nem negar."
+    instr = f"Hoje é {c.data_extenso(dt.date.today())}. " + _INSTR_VERIFICAR
+    pergunta = f"Afirmação: {afirmacao}"
+    resultados = c._formatar_resultados(achados[:8])
+    resposta = ""
+    try:
+        import jarvis_resumo_nuvem as rn
+        resposta = c._limpar_llm(rn.resumir(instr, pergunta, resultados))
+        if resposta:
+            c.log("Verificar texto: veredito pela nuvem (Gemini).")
+    except Exception:  # noqa: BLE001
+        resposta = ""
+    if not resposta:
+        try:
+            resposta = c._limpar_llm(c._com_prazo(lambda: ctx.llm(instr, f"{pergunta}\n\nResultados:\n{resultados}", False), c.PRAZO_RESUMO_PESQUISA))
+        except c._SemIA as exc:
+            c.log(f"Verificar texto: a IA não julgou ({exc}).")
+            return c.resposta_direta(achados, 2).replace("Não consegui resumir com a IA agora, mas achei isto.",
+                                                          "Não consegui julgar com a IA agora, mas achei isto.")
+    if not resposta:
+        return "Achei resultados, mas não consegui julgar agora."
+    if len(resposta) > 480:
+        resposta = resposta[:480].rsplit(" ", 1)[0].rstrip(",;:") + "."
+    return resposta
+
+
 # ------------------------------------------------------------------ conta passo a passo: "Jarvis, soma." -> você seleciona e diz "esse"
 _OPERACOES = {"som": "soma", "med": "media", "mul": "multiplicacao", "sub": "subtracao"}
 _NOME_OP = {"soma": "Soma", "media": "Média", "multiplicacao": "Produto", "subtracao": "Resultado"}
@@ -282,6 +390,7 @@ def _resultado_da_conta(op: str, valores: list) -> float:
 
 def _copiar_selecionado(nome: str) -> str | None:
     """Copia a seleção da janela da frente (Ctrl+Insert) e devolve o texto; devolve a área de transferência como estava."""
+    c.barrar_celular()   # 22/12: a seleção da tela não vai para o celular
     antigo = c.ler_area()
     marca = f"__jarvis_{time.time_ns()}__"
     c.escrever_area(marca)
@@ -365,6 +474,226 @@ def _conta_passo_a_passo(f: Fala, ctx: Contexto) -> str | None:
         ctx.falar("Não entendi. Selecione o valor e diga: esse. Para terminar, diga: total.")
     todos = [v for g in grupos for v in g]
     return f"Parei por aqui. {_NOME_OP[op]}: {_numero_br(_resultado_da_conta(op, todos))}." if todos else "Parei por aqui, não somei nada."
+
+
+# ------------------------------------------------------------------ converter moedas ("converta 5.590 ienes em reais")
+# 2/12: o Gian pediu "Converta esse valor em reais"; o agente não sabia, pediu o valor e, com "5.590 ienes", só repetiu a cotação do dia (0,03477) sem fazer
+# a conta. Agora a conta é feita AQUI, em Python (modelo pequeno erra aritmética), com a cotação de APIs gratuitas e sem chave (AwesomeAPI e, se cair,
+# open.er-api.com), guardada por 15 min. Sem IA, sem custo. "esse valor/isso" lê a seleção (ou pergunta o valor e a moeda).
+_MOEDAS_NOMES = {
+    "BRL": ("real", "reais"), "USD": ("dólar", "dólares"), "EUR": ("euro", "euros"), "JPY": ("iene", "ienes"), "GBP": ("libra esterlina", "libras esterlinas"),
+    "CNY": ("yuan", "yuans"), "ARS": ("peso argentino", "pesos argentinos"), "CLP": ("peso chileno", "pesos chilenos"), "MXN": ("peso mexicano", "pesos mexicanos"),
+    "UYU": ("peso uruguaio", "pesos uruguaios"), "CAD": ("dólar canadense", "dólares canadenses"), "AUD": ("dólar australiano", "dólares australianos"),
+    "CHF": ("franco suíço", "francos suíços"),
+}
+_MOEDAS_PALAVRAS = {
+    "real": "BRL", "reais": "BRL", "brl": "BRL", "dolar": "USD", "dolares": "USD", "usd": "USD", "dolar americano": "USD", "dolares americanos": "USD",
+    "euro": "EUR", "euros": "EUR", "eur": "EUR", "iene": "JPY", "ienes": "JPY", "yen": "JPY", "yens": "JPY", "jpy": "JPY",
+    "libra esterlina": "GBP", "libras esterlinas": "GBP", "gbp": "GBP", "yuan": "CNY", "yuans": "CNY", "renminbi": "CNY", "cny": "CNY",
+    "peso argentino": "ARS", "pesos argentinos": "ARS", "peso chileno": "CLP", "pesos chilenos": "CLP", "peso mexicano": "MXN", "pesos mexicanos": "MXN",
+    "peso uruguaio": "UYU", "pesos uruguaios": "UYU", "dolar canadense": "CAD", "dolares canadenses": "CAD", "dolar australiano": "AUD",
+    "dolares australianos": "AUD", "franco suico": "CHF", "francos suicos": "CHF",
+}
+_ALT_MOEDA = "|".join(sorted((re.escape(k) for k in _MOEDAS_PALAVRAS), key=len, reverse=True))
+_RE_MOEDA_ALVO = re.compile(rf"\b(?:em|para|pra|pro)\s+(?:o |a |os |as )?(?P<m>{_ALT_MOEDA})\b")
+_RE_MOEDA_VALOR = re.compile(rf"(?<![\w.,-])(?P<n>\d{{1,3}}(?:\.\d{{3}})+(?:,\d+)?|\d+(?:[.,]\d+)?)\s*(?P<mult>mil|milhao|milhoes)?\s*(?:de )?(?P<m>(?:{_ALT_MOEDA})\b)?")
+_RE_MOEDA_PEDIDO = re.compile(r"^(?:jarvis )?(?:me )?(?:convert\w*|transform\w*|pass[ae]\w*|calcul\w*|quanto (?:e|sao|da|fica|vale|valem|custa|custam|seria|ficaria)|quantos? \w+ (?:e|sao|vale|valem))\b")
+_RE_MOEDA_ESSE = re.compile(r"\b(?:esse|este|isso|essa|desse|valor|numero|selec\w*|copiei|copiad\w*)\b")
+_COTACOES: dict = {}   # código -> (horário, quanto vale 1 unidade em reais)
+VALIDADE_COTACAO_S = 900.0
+
+
+def _numero_da_fala(n: str, mult: str | None) -> float | None:
+    try:
+        if re.fullmatch(r"\d{1,3}(?:\.\d{3})+(?:,\d+)?", n):
+            v = float(n.replace(".", "").replace(",", "."))
+        else:
+            v = float(n.replace(",", "."))
+    except ValueError:
+        return None
+    return v * {"mil": 1e3, "milhao": 1e6, "milhoes": 1e6}.get(mult or "", 1)
+
+
+def extrair_moeda(texto: str) -> tuple[float | None, str | None, str | None]:
+    """(valor, moeda de origem, moeda de destino) do que foi dito; o que não aparece fica None. A fala já vem sem acento."""
+    s = texto
+    para = None
+    achou = None
+    for achou in _RE_MOEDA_ALVO.finditer(s):
+        pass
+    if achou is not None:
+        para = _MOEDAS_PALAVRAS[achou.group("m")]
+        s = s[:achou.start()] + " " + s[achou.end():]
+    simbolo_real = bool(re.search(r"\br\$", s))
+    s = re.sub(r"\br\$\s*", "", s)   # "R$ 5,00" -> "5,00" (a moeda é reais)
+    valor = de = None
+    for m in _RE_MOEDA_VALOR.finditer(s):
+        v = _numero_da_fala(m.group("n"), m.group("mult"))
+        if v is None:
+            continue
+        if m.group("m"):
+            return v, _MOEDAS_PALAVRAS[m.group("m")], para
+        if valor is None:
+            valor = v
+            if simbolo_real:
+                return v, "BRL", para
+    for m in re.finditer(rf"\b(?P<m>{_ALT_MOEDA})\b", s):
+        de = _MOEDAS_PALAVRAS[m.group("m")]
+        break
+    return valor, de, para
+
+
+def _taxa_em_reais(cod: str) -> float:
+    """Quanto vale 1 unidade da moeda em reais. Levanta OSError/ValueError se nenhuma fonte responder."""
+    if cod == "BRL":
+        return 1.0
+    agora = time.time()
+    antigo = _COTACOES.get(cod)
+    if antigo and agora - antigo[0] < VALIDADE_COTACAO_S:
+        return antigo[1]
+    taxa = None
+    try:
+        status, dados = c._http("GET", f"https://economia.awesomeapi.com.br/json/last/{cod}-BRL", timeout=6)
+        if status == 200 and dados:
+            taxa = float(dados[f"{cod}BRL"]["bid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        taxa = None
+    if not taxa:
+        status, dados = c._http("GET", f"https://open.er-api.com/v6/latest/{cod}", timeout=6)
+        if status != 200 or not dados or dados.get("result") != "success":
+            raise OSError("sem cotação")
+        taxa = float(dados["rates"]["BRL"])
+    if not taxa or not math.isfinite(taxa) or not 1e-6 <= taxa <= 1e6:
+        raise ValueError("cotação inválida")
+    _COTACOES[cod] = (agora, taxa)
+    return taxa
+
+
+def _nome_moeda(cod: str, valor: float) -> str:
+    sing, plur = _MOEDAS_NOMES[cod]
+    return sing if abs(valor - 1) < 1e-9 else plur
+
+
+def _taxa_falada(t: float) -> str:
+    return (f"{t:.4f}" if t < 1 else f"{t:.2f}").rstrip("0").rstrip(".").replace(".", ",")
+
+
+def converter_moeda(valor: float, de: str, para: str) -> str:
+    """Frase pronta: "5.590 ienes são 194,36 reais, na cotação de agora (1 iene = 0,0348 reais)." Sem internet: devolve o aviso."""
+    if de == para:
+        return f"É a mesma moeda: {_numero_br(valor)} {_nome_moeda(de, valor)}."
+    try:
+        taxa = _taxa_em_reais(de) / _taxa_em_reais(para)
+    except (OSError, ValueError):
+        return "Não consegui a cotação agora, parece que estou sem internet. Tente de novo daqui a pouco."
+    res = round(valor * taxa, 2) if math.isfinite(valor * taxa) and abs(valor * taxa) < 1e15 else None
+    if res is None:
+        return "Esse valor é grande demais para eu converter."
+    if abs(valor - 1) < 1e-9:
+        return f"1 {_MOEDAS_NOMES[de][0]} é {_numero_br(res)} {_nome_moeda(para, res)}, na cotação de agora."
+    return (f"{_numero_br(valor)} {_nome_moeda(de, valor)} {'é' if abs(valor - 1) < 1e-9 else 'são'} {_numero_br(res)} {_nome_moeda(para, res)}, "
+            f"na cotação de agora: 1 {_MOEDAS_NOMES[de][0]} é {_taxa_falada(taxa)} {_nome_moeda(para, taxa)}.")
+
+
+def _converter_moeda(f: Fala, ctx: Contexto) -> str | None:
+    s = o.sem_acento(f.tudo_com_digitos()).strip(" .,!?").lower()
+    if not _RE_MOEDA_PEDIDO.match(s) or len(s.split()) > 16:
+        return None
+    valor, de, para = extrair_moeda(s)
+    if de is None and valor is None and para is None:
+        return None
+    if para is None and de is not None and de != "BRL" and re.match(r"^(?:jarvis )?(?:me )?(?:convert\w*|quanto|quantos?)\b", s):
+        para = "BRL"   # "quanto são 100 dólares?" -> em reais ("passa 5 dólares para o pai" não é conversão)
+    if para is None:
+        return None
+    if valor is None:
+        if not _RE_MOEDA_ESSE.search(s):
+            return None
+        _h, _tit, nome = _janela_da_frente()
+        if nome in ("firefox", "waterfox"):
+            return "Eu não mexo no Firefox. Copie o valor e diga o valor e a moeda, por exemplo: converte 5 mil ienes em reais."
+        if not c.guarda_jogo(ctx, "copiar o texto selecionado"):
+            return "Ok, não copiei."
+        texto = _copiar_selecionado(nome) or c.ler_area() or ""
+        if len(texto) > 80 or texto.startswith("__jarvis_"):
+            texto = ""   # texto longo (ou o resto da marca do Jarvis) não é "um valor": pergunta em vez de pegar um número qualquer
+        v2, d2, _p2 = extrair_moeda(o.sem_acento(texto).lower()) if texto else (None, None, None)
+        valor, de = v2, (de or d2)
+        if valor is None or de is None:
+            ctx.falar("Qual é o valor e a moeda? Por exemplo: 5 mil ienes." if valor is None else f"Em que moeda está o valor {_numero_br(valor)}?")
+            resp = o.sem_acento(Fala(ctx.ouvir() or "").tudo_com_digitos()).strip(" .,!?").lower()
+            if not resp:
+                return "Não ouvi o valor. Peça de novo quando quiser."
+            v3, d3, _p3 = extrair_moeda(resp)
+            if valor is None:
+                valor = v3
+            de = de or d3
+            if valor is None or de is None:
+                return "Não entendi o valor ou a moeda. Diga, por exemplo: converte 5 mil ienes em reais."
+    if de is None:
+        return None
+    return converter_moeda(valor, de, para)
+
+
+
+# ------------------------------------------------------------------ modo análise: "analisa", "pensa bem", "compara", "vale a pena", "prós e contras"
+# 2/12: o agente local responde sem raciocínio (2-3 s; é o que deixa o Jarvis rápido) e por isso é fraco em análise. Aqui o Gian PEDE para pensar:
+# o Gemini (plano gratuito, só a pergunta, sem dado pessoal) responde com raciocínio; se a nuvem não puder (sem chave, modo offline, pergunta
+# sensível, cota), o modelo local responde pensando, com prazo. Com jogo aberto o modelo local não é usado (a placa é do jogo). Custo: zero.
+PRAZO_ANALISE_LOCAL = 50.0   # prazo TOTAL do pedido (nuvem + reserva local); o local nunca fica com menos que MIN_ANALISE_LOCAL
+MIN_ANALISE_LOCAL = 15.0
+FOLGA_NUVEM = 3.0
+_RE_ANALISE_INICIO = re.compile(
+    r"^(?:jarvis )?(?:por favor )?(?:me )?(?:analis[ae]r?|pens[ae]r? (?:bem|melhor|com calma|direito)|racioc?in[ae]r?|avali[ae]r?|compar[ae]r?|"
+    r"explic[ae]r? (?:passo a passo|com calma|detalhadamente|em detalhes)|ajud[ae] a (?:decidir|escolher|pensar|entender)|"
+    r"(?:quais )?(?:sao )?(?:os )?(?:pros e contras|vantagens e desvantagens)|vale a pena|o que (?:voce )?acha (?:de|d[oa]|sobre)|"
+    r"faz(?:er)? uma analise|qual (?:e )?a melhor (?:opcao|escolha|forma)|(?:me )?convenc[ae])\b")
+_RE_ANALISE_NAO = re.compile(r"\b(?:selec\w*|copiei|copiad\w*|verdade|falso|fake|logs?|arquivos?|pasta|tela|janela|travando|volume|brilho|"
+                             r"nao abre|nao funciona|nao inicia|nao liga|nao conecta|travou|trava|crashou|crasha|fecha sozinho|deu erro|com erro)\b")   # (os últimos: diagnóstico de programa, de outro comando)
+# "analisa/avalia meu pc" é diagnóstico do computador (outros comandos), não análise; "vale a pena comprar um computador" é análise
+_RE_ANALISE_SISTEMA = re.compile(r"^(?:jarvis )?(?:por favor )?(?:me )?(?:analis|avali)\w*\b.*\b(?:pc|computador|memoria|disco|cpu|gpu|placa de video|processos?|rede|internet|desempenho|lento)\b")
+_INSTR_ANALISE = ("Você é um assistente analítico. Pense com cuidado antes de responder: considere os dois lados, os números envolvidos e as premissas. "
+                  "Responda em português do Brasil, para ser FALADO: comece pela conclusão ou recomendação e dê as razões principais, em até 6 frases curtas, "
+                  "sem markdown, sem listas, sem símbolos e sem ler endereços de sites. Se faltar uma informação essencial, diga qual em uma frase. "
+                  "Se a resposta depender de fatos atuais ou números que você não tem certeza, diga isso em vez de inventar.")
+
+
+def _analisar(f: Fala, ctx: Contexto) -> str | None:
+    t = f.t
+    n = len(t.split())
+    if n < 4 or n > 70 or not _RE_ANALISE_INICIO.match(t) or _RE_ANALISE_NAO.search(t) or _RE_ANALISE_SISTEMA.match(t):
+        return None
+    pergunta = re.sub(r"\s+", " ", f.tudo_com_digitos() or f.tudo()).strip()
+    c.marcar_privado(120.0)   # a análise pode ser pessoal ("vale a pena eu mudar de emprego"): não vai para o log nem para a conversa recente
+    sensivel = bool(c._RE_DADO_SENSIVEL.search(t))
+    jogando = bool(c._jogo_competitivo())
+    inicio = time.monotonic()
+    instr = f"Hoje é {c.data_extenso(dt.date.today())}. " + _INSTR_ANALISE
+    ctx.falar("Deixa eu pensar com calma.")
+    resposta = ""
+    if not sensivel:
+        try:
+            import jarvis_resumo_nuvem as rn
+            # prazo TOTAL (o timeout do urlopen é por operação de socket): nuvem no máximo PRAZO_ANALISE + FOLGA_NUVEM, e o local fica com o que sobrar
+            resposta = c._limpar_llm(c._com_prazo(lambda: rn.analisar(instr, pergunta), rn.PRAZO_ANALISE + FOLGA_NUVEM))
+            if resposta:
+                c.log("Análise: resposta pela nuvem (Gemini).")
+        except Exception:  # noqa: BLE001
+            resposta = ""
+    if not resposta and jogando:
+        return "Com o jogo aberto eu não gasto a placa pensando nisso. Peça de novo depois da partida."
+    if not resposta:
+        try:
+            resposta = c._limpar_llm(c._com_prazo(lambda: ctx.llm(instr, pergunta, True), max(MIN_ANALISE_LOCAL, PRAZO_ANALISE_LOCAL - (time.monotonic() - inicio))))
+            if resposta:
+                c.log("Análise: resposta pelo modelo local.")
+        except c._SemIA as exc:
+            c.log(f"Análise: o modelo local não respondeu ({exc}).")
+    if not resposta:
+        return "Não consegui pensar nisso agora. Tente de novo daqui a pouco."
+    if len(resposta) > 900:   # é falado: corta numa frase inteira
+        resposta = resposta[:900].rsplit(". ", 1)[0].rstrip(",;:") + "."
+    return resposta
 
 
 # ------------------------------------------------------------------ modo do agente (online/offline)
@@ -462,6 +791,7 @@ def montar_argv(spec: dict) -> tuple[list | None, str, Path]:
 
 def executar_cadastrado(spec: dict, ctx: Contexto) -> str:
     nome = spec["nome"]
+    c.barrar_celular()   # 22/12: comando cadastrado (script/exe) só pela voz no PC
     if not c.guarda_jogo(ctx, f"executar {nome}"):
         return "Ok, não executei."
     if spec["tipo"] == "frases":
@@ -558,6 +888,61 @@ def _busca_na_tela(f: Fala, ctx: Contexto) -> str | None:
     base = "https://www.youtube.com/results?search_query=" if onde == "youtube" else "https://www.google.com/search?q="
     c._abrir_uri(base + quote_plus(busca))
     return "Procurando no YouTube." if onde == "youtube" else "Pesquisando no Google."
+
+
+# ------------------------------------------------------------------ "abre a notícia do X no Chrome": abre a notícia no NAVEGADOR (resumo continua só falado)
+# 29/11: "Abre a notícia do Sombra do Ratinho no Chrome." virou resumo falado (a palavra "notícia" acionava a pesquisa automática antes do comando de
+# abrir). Regra do Gian: PEDIU PARA ABRIR (no Chrome/navegador) = abre a notícia na tela; pediu RESUMO/"o que diz" = só o áudio, como era.
+_RE_ABRIR_NOTICIA = re.compile(
+    r"^(?:(?:por favor|jarvis) )?(?:abr\w+|mostr\w+|traz\w*|traga|quero ver|me mostr\w+|vai (?:para|pra)|va (?:para|pra)|ve)\s+(?:(?:a|as|uma|umas|aquela|essa|esta)\s+)?"
+    r"(?:ultim\w+\s+)?(?:noticias?|materias?|reportagem|reportagens|manchetes?)(?P<resto>.*)$")
+_NAVEGADORES_NOMES = {"chrome": "chrome", "google chrome": "chrome", "edge": "msedge", "microsoft edge": "msedge", "brave": "brave", "firefox": "firefox",
+                      "opera": "opera", "vivaldi": "vivaldi"}
+
+
+def _abrir_no_navegador(url: str, navegador: str = "") -> None:
+    """Abre `url` no navegador pedido (chrome/msedge/brave...) ou no padrão. O 'start' acha o programa pelo nome registrado no Windows."""
+    if navegador:
+        subprocess.Popen(["cmd.exe", "/c", "start", "", navegador, url], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), close_fds=True)
+    else:
+        c._abrir_uri(url)
+
+
+def _abrir_noticia(f: Fala, ctx: Contexto) -> str | None:
+    from urllib.parse import quote_plus
+
+    t = f.t
+    if len(t.split()) > 16:
+        return None
+    m = _RE_ABRIR_NOTICIA.match(t)
+    if not m:
+        return None
+    resto = m.group("resto") or ""
+    if re.search(r"\b(?:resum\w*|le|ler|leia|fal[ae]\w*|conta\w*|diz|explic\w*|traduz\w*)\b", resto) or re.search(r"\b(?:em voz alta|so o audio|so audio)\b", resto):
+        return None   # "abre e resume": o resumo falado fica com a pesquisa automática
+    navegador = ""
+    mn = re.search(r"\b(?:no|na|pelo|pela|em|com)\s+(?:o\s+)?(google chrome|chrome|microsoft edge|edge|brave|firefox|opera|vivaldi|navegador|google|internet)\b", resto)
+    if mn:
+        navegador = _NAVEGADORES_NOMES.get(mn.group(1), "")
+        resto = resto[:mn.start()] + resto[mn.end():]
+    # o assunto: o que vem depois de "do/da/de/sobre/que fala (de|sobre)/com" na fala original (com maiúsculas e acentos)
+    ms = re.match(r"^\s*(?:(?:do|da|de|dos|das|sobre|a respeito de|que (?:fala|trata)(?: de| do| da| sobre)?|com|em relacao a)\s+)+(.+?)\s*$", resto)
+    assunto = ""
+    if ms:
+        fim_original = f.bruto.lower()
+        # acha o mesmo trecho no texto original (sem normalizar), para a busca levar nomes próprios com acento
+        ini_busca = t.find(ms.group(1))
+        assunto = f.original(ini_busca, ini_busca + len(ms.group(1))).strip(" .,!?") if ini_busca >= 0 else ms.group(1)
+    if not c.guarda_jogo(ctx, "abrir o navegador"):
+        return "Ok, não abri."
+    if assunto:
+        url = "https://www.google.com/search?q=" + quote_plus(assunto) + "&tbm=nws&hl=pt-BR&gl=BR"
+        fala = f"Abrindo as notícias sobre {assunto}."
+    else:
+        url = "https://news.google.com/?hl=pt-BR&gl=BR&ceid=BR:pt-419"
+        fala = "Abrindo as notícias."
+    _abrir_no_navegador(url, navegador)
+    return fala
 
 
 # ------------------------------------------------------------------ arquivos de texto por voz (só na pasta do Jarvis)
@@ -901,22 +1286,43 @@ def ler_exemplos() -> list:
     return [x for x in d if isinstance(x, dict) and isinstance(x.get("fala"), str) and isinstance(x.get("cmd"), str)] if isinstance(d, list) else []
 
 
-def registrar_exemplo(fala: str, cmd: str) -> bool:
-    """Guarda (ou reforça) fala -> comando. False se não vale guardar."""
+_RE_MENSAGEM = re.compile(r"\b(?:whatsapp|zap|zapzap|wpp|mensagem|mensagens|msg|recado|recados)\b")
+
+
+def exemplo_valido(fala: str, cmd: str) -> bool:
+    """Vale a pena guardar fala -> comando? (frase e comando sãos, comando permitido, sem dado sensível)"""
     import jarvis_ia
 
     f_n, c_n = c.norm(fala), c.norm(cmd)
-    if (not f_n or not c_n or f_n == c_n or len(f_n.split()) > 14 or len(cmd) > 120 or not jarvis_ia.validar([cmd])[0]
-            or jarvis_ia._PEDE_CONFIRMACAO.match(c_n) or c._RE_DADO_SENSIVEL.search(f_n)):
-        return False   # (comando que pede confirmação, como "fecha X", nunca vira exemplo nem atalho; fala com dado sensível também não)   # igual ao comando (já funciona sem ajuda), longo demais ou fora do catálogo permitido
+    if _RE_MENSAGEM.search(f_n) or _RE_MENSAGEM.search(c_n):
+        return False   # fala/comando sobre WhatsApp ou mensagens: a pergunta "guardo isso?" repetiria a frase em voz alta (pode ter conteúdo pessoal)
+    # comando que pede confirmação (como "fecha X") nunca vira exemplo nem atalho; fala com dado sensível também não;
+    # igual ao comando (já funciona sem ajuda), longo demais ou fora do catálogo permitido também não
+    return not (not f_n or not c_n or f_n == c_n or len(f_n.split()) > 14 or len(cmd) > 120 or not jarvis_ia.validar([cmd])[0]
+                or jarvis_ia._PEDE_CONFIRMACAO.match(c_n) or c._RE_DADO_SENSIVEL.search(f_n))
+
+
+def registrar_exemplo(fala: str, cmd: str, confirmado: bool = True) -> bool:
+    """Guarda (ou reforça) fala -> comando. False se não vale guardar. `confirmado`: o Gian disse "sim" a "guardo isso?". Só exemplos
+    confirmados entram no prompt do modelo e podem rodar direto (17/11: o Whisper pequeno ouviu "Desha o vídeo de full screen" e a nuvem
+    adivinhou o comando ERRADO, que ficou guardado sem ninguém conferir). Exemplos antigos, sem a marca, ficam inertes."""
+    f_n, c_n = c.norm(fala), c.norm(cmd)
+    if not exemplo_valido(fala, cmd):
+        return False
     with _ARQ_LOCK:
         lista = ler_exemplos()
         for x in lista:
             if c.norm(x["fala"]) == f_n:
-                x["cmd"], x["vezes"], x["ts"] = cmd, int(x.get("vezes", 1)) + (1 if c.norm(x["cmd"]) == c_n else 0), int(time.time())
+                mesmo = c.norm(x["cmd"]) == c_n
+                if mesmo:
+                    x["vezes"] = int(x.get("vezes", 1)) + 1
+                    x["confirmado"] = bool(x.get("confirmado")) or bool(confirmado)
+                else:   # o comando mudou: recomeça a contagem; só vale se o Gian confirmou o novo
+                    x["cmd"], x["vezes"], x["confirmado"] = cmd, 1, bool(confirmado)
+                x["ts"] = int(time.time())
                 break
         else:
-            lista.append({"fala": fala.strip()[:140], "cmd": cmd.strip(), "vezes": 1, "ts": int(time.time())})
+            lista.append({"fala": fala.strip()[:140], "cmd": cmd.strip(), "vezes": 1, "ts": int(time.time()), "confirmado": bool(confirmado)})
         lista = sorted(lista, key=lambda x: x.get("ts", 0))[-MAX_EXEMPLOS:]
         try:
             ARQ_EXEMPLOS.parent.mkdir(parents=True, exist_ok=True)
@@ -928,24 +1334,91 @@ def registrar_exemplo(fala: str, cmd: str) -> bool:
     return True
 
 
+PERGUNTA_POS: dict = {"texto": ""}   # pergunta de aprendizado a falar DEPOIS da resposta (o laço principal a pega com pergunta_pos())
+
+
+def propor_exemplo(fala: str, cmd: str) -> bool:
+    """A nuvem traduziu `fala` em `cmd` e deu certo. Em vez de gravar às cegas, prepara a pergunta "guardo isso?" (True = há pergunta).
+    Nunca com jogo/modo jogo ligado (o Whisper pequeno ouve pior e uma pergunta falada atrapalha a partida). Exemplo que o Gian JÁ confirmou
+    e que se repete só reforça a contagem, sem perguntar de novo."""
+    if not exemplo_valido(fala, cmd):
+        return False
+    try:
+        import jarvis_hud
+
+        if jarvis_hud.jogo_aberto():
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    f_n, c_n = c.norm(fala), c.norm(cmd)
+    with _ARQ_LOCK:
+        if any(c.norm(x["fala"]) == f_n and c.norm(x["cmd"]) == c_n and x.get("confirmado") for x in ler_exemplos()):
+            registrar_exemplo(fala, cmd, confirmado=True)   # já confirmado antes: reforça
+            return False
+        _PENDENTE.update(tipo="exemplo", dados=(fala.strip(), cmd.strip()), ts=time.time())
+        PERGUNTA_POS["texto"] = f"Quer que eu guarde que {fala.strip(' .!?')} quer dizer {cmd.strip()}?"
+    return True
+
+
+def pergunta_pos() -> str:
+    """A pergunta de aprendizado pendente ("" se não há); sai uma vez só e reinicia os 45 s para o Gian responder."""
+    with _ARQ_LOCK:
+        texto, PERGUNTA_POS["texto"] = PERGUNTA_POS["texto"], ""
+        if texto and _PENDENTE["tipo"] == "exemplo":
+            _PENDENTE["ts"] = time.time()
+            return texto
+    return ""
+
+
 def exemplo_exato(fala: str) -> str:
     """Comando que a nuvem já traduziu 2 vezes para exatamente esta frase ("" se não há)."""
     f_n = c.norm(fala)
     for x in ler_exemplos():
-        if c.norm(x["fala"]) == f_n and int(x.get("vezes", 1)) >= 2:
+        if c.norm(x["fala"]) == f_n and int(x.get("vezes", 1)) >= 2 and x.get("confirmado"):
             return x["cmd"]
     return ""
 
 
 def exemplos_prompt(fala: str, n: int = 5) -> str:
-    """Até n exemplos parecidos com a frase, para o modelo local (um por linha, no formato do prompt da IA)."""
+    """Até n exemplos parecidos com a frase, para o modelo local (um por linha, no formato do prompt da IA): primeiro os que o Gian
+    confirmou com "sim", depois os da semente / aprendidos com o uso (jarvis_aprender), sem repetir o mesmo comando."""
     f_n = c.norm(fala)
-    pares = sorted(((difflib.SequenceMatcher(None, f_n, c.norm(x["fala"])).ratio(), x) for x in ler_exemplos()), key=lambda p: -p[0])
-    boas = [x for r, x in pares if r >= 0.35][:n]
+    pares = sorted(((difflib.SequenceMatcher(None, f_n, c.norm(x["fala"])).ratio(), x) for x in ler_exemplos() if x.get("confirmado")), key=lambda p: -p[0])
+    boas = [(x["fala"], x["cmd"]) for r, x in pares if r >= 0.35][:n]
+    try:
+        import jarvis_aprender
+        usados = {c.norm(cmd) for _, cmd in boas}
+        boas += [(f, cmd) for f, cmd in jarvis_aprender.exemplos_para(fala, n) if c.norm(cmd) not in usados][:max(0, n - len(boas))]
+    except Exception:  # noqa: BLE001 (o aprendizado nunca derruba o prompt)
+        pass
     if not boas:
         return ""
     return "\nExemplos que o Gian já usou (frase -> comando):\n" + "\n".join(
-        f'{json.dumps(x["fala"], ensure_ascii=False)} -> {{"comandos": [{json.dumps(x["cmd"], ensure_ascii=False)}]}}' for x in boas) + "\n"
+        f'{json.dumps(f, ensure_ascii=False)} -> {{"comandos": [{json.dumps(cmd, ensure_ascii=False)}]}}' for f, cmd in boas) + "\n"
+
+
+def existentes_para_aprendizado() -> set:
+    """Frases que já têm tratamento (exemplos confirmados, atalhos de voz, comandos cadastrados): o aprendizado não duplica."""
+    nomes = {c.norm(x["fala"]) for x in ler_exemplos() if x.get("confirmado")}
+    try:
+        nomes |= set(carregar_comandos().keys())
+    except Exception:  # noqa: BLE001
+        pass
+    return nomes
+
+
+def validar_para_aprendizado(fala: str, cmd: str) -> bool:
+    """O par frase -> comando pode entrar no aprendizado? (mesmas regras dos exemplos: catálogo permitido, sem confirmação, sem WhatsApp)"""
+    return exemplo_valido(fala, cmd)
+
+
+def espelhar_persona() -> list:
+    """Atualiza SOUL/USER/MEMORY.md do OpenJarvis com o que o Jarvis sabe (sem duplicar). Devolve os arquivos escritos."""
+    import jarvis_agente
+    import jarvis_aprender
+    confirmados = [f"{x['fala']} -> {x['cmd']}" for x in ler_exemplos() if x.get("confirmado")] + jarvis_aprender.pares_aprendidos()
+    return jarvis_aprender.espelhar(soul=jarvis_agente.PROMPT_SISTEMA, user=jarvis_agente.PERFIL_USUARIO.replace(jarvis_agente.MARCA_PERFIL, "").strip(),
+                                    fatos=c.ler_memoria(), atalhos=nomes_cadastrados(), confirmados=confirmados)
 
 
 # ------------------------------------------------------------------ aprender com o uso (sempre perguntando antes de gravar)
@@ -1032,6 +1505,9 @@ def _aprendizado(f: Fala, ctx: Contexto) -> str | None:
             if tipo == "fato":
                 _RECUSAS["n"] = 0
                 return guardar_fato(dados)
+            if tipo == "exemplo":   # "guardo que X quer dizer Y?" -> sim
+                _RECUSAS["n"] = 0
+                return "Guardei." if registrar_exemplo(*dados, confirmado=True) else "Não consegui guardar isso."
             if tipo == "base":   # a solução veio da internet: guarda na base do Jarvis (aprendido.md)
                 import jarvis_base
 
@@ -1344,6 +1820,6 @@ def _vozes_extras(f: Fala, ctx: Contexto) -> str | None:
 
 
 HANDLERS_PRIMEIROS: list[Callable] = [_aprendizado, _continuar_leitura]   # o "sim/não" a uma pergunta de aprendizado vem antes de qualquer outro comando
-HANDLERS: list[Callable] = [_correcoes_voz, _abas, _atualizador, _steam, _selecao, _conta_passo_a_passo, _modo_agente, _sensibilidade, _atalhos_voz_travada, _memoria_travada,
+HANDLERS: list[Callable] = [_correcoes_voz, _abas, _atualizador, _steam, _selecao, _conta_passo_a_passo, _converter_moeda, _analisar, _modo_agente, _sensibilidade, _atalhos_voz_travada, _memoria_travada,
                             _cadastrados, _busca_na_tela, _arquivos, _calendario, _vozes_extras]
 HANDLERS_FINAIS: list[Callable] = [atalho_por_nome, _fato_sobre_mim]   # entram DEPOIS de todos os comandos (ver jarvis_comandos.py)

@@ -57,7 +57,7 @@ try {
     $uv = (Get-Command uv -ErrorAction SilentlyContinue).Source
     if (-not $uv) { Falha 'uv não encontrado no PATH.' }
 
-    $arquivosPy = @('jarvis_escuta.py', 'jarvis_comandos.py', 'jarvis_otimizar.py', 'jarvis_hud.py', 'jarvis_stt.py', 'jarvis_ia.py', 'jarvis_agente.py', 'jarvis_extras.py', 'jarvis_pastas.py', 'jarvis_chamada.py', 'jarvis_base.py', 'jarvis_painel.py', 'jarvis_remoto.py', 'jarvis_diag.py', 'jarvis_zap.py')
+    $arquivosPy = @('jarvis_escuta.py', 'jarvis_comandos.py', 'jarvis_otimizar.py', 'jarvis_hud.py', 'jarvis_stt.py', 'jarvis_ia.py', 'jarvis_agente.py', 'jarvis_extras.py', 'jarvis_pastas.py', 'jarvis_chamada.py', 'jarvis_base.py', 'jarvis_painel.py', 'jarvis_remoto.py', 'jarvis_diag.py', 'jarvis_zap.py', 'jarvis_traces.py', 'jarvis_aprender.py', 'jarvis_resumo_nuvem.py', 'jarvis_instancia.py', 'jarvis_par.py', 'jarvis_menu.py', 'jarvis_fala_natural.py')
     foreach ($a in $arquivosPy) {
         if (-not (Test-Path (Join-Path $PSScriptRoot $a))) { Falha "$a não está ao lado deste script ($PSScriptRoot)." }
     }
@@ -92,6 +92,10 @@ try {
 @echo off
 set "SRC=%LOCALAPPDATA%\OpenJarvis\src"
 set PYTHONUTF8=1
+rem 21/12: o Jarvis.exe (PyInstaller) deixa TCL_LIBRARY/TK_LIBRARY apontando para a pasta temporaria dele, que some quando ele termina: o Tk do Jarvis
+rem herdava isso e nao achava o init.tcl (log de 05/12 e 18/12: "HUD desativado", sem indicador na tela). Limpar aqui resolve para qualquer atalho.
+set "TCL_LIBRARY="
+set "TK_LIBRARY="
 set "UV=$uv"
 if not exist "%UV%" set "UV=uv"
 set "LOG=%LOCALAPPDATA%\OpenJarvis\inicializacao.log"
@@ -99,20 +103,36 @@ rem Registro de cada partida: se o atalho do Windows chegou ate aqui, a linha ap
 echo %date% %time% jarvis-escuta.cmd iniciou >> "%LOG%"
 rem No logon a rede pode nao ter subido: o "uv run" normal consulta a internet, espera ~60 s e FALHA (o Jarvis nao abre).
 rem --offline resolve pelo cache em 0,3 s. --no-sync: nunca refaz/esvazia o ambiente do OpenJarvis no meio da inicializacao.
+rem 2/12: executavel proprio do Jarvis (copia do Python com o nome e o icone dele no Gerenciador de Tarefas; criar_runtime_jarvis.ps1).
+rem Vale se passar no teste de imports a cada partida; se faltar algo (cache do uv limpo, pasta apagada), volta ao "uv run" de antes.
+set "RT=%LOCALAPPDATA%\OpenJarvis\runtime\python.exe"
+set "USARRT="
+if exist "%RT%" ("%RT%" -c "import pystray, PIL, ddgs, kokoro_onnx, nanobot, faster_whisper, sounddevice, psutil, tkinter" >nul 2>&1 && set "USARRT=1")
+echo %date% %time% executavel proprio do Jarvis: [%USARRT%] (vazio = usando o uv) >> "%LOG%"
 set "OFFLINE=--offline"
+if defined USARRT goto sem_uv
 "%UV%" run --offline --no-sync --project "%SRC%" --with "openwakeword==0.6.0" --with pystray --with pillow --with ddgs --with kokoro-onnx --with nanobot-ai python -c "pass" >nul 2>&1
 rem Nao use "if errorlevel 1" aqui: ele ignora codigos negativos (como o de uma falha fatal).
 if not "%errorlevel%"=="0" set "OFFLINE="
 echo %date% %time% uv: [%OFFLINE%] (vazio = cache incompleto, usando a rede) >> "%LOG%"
+:sem_uv
 set "TENTATIVAS=0"
 :partida
+if defined USARRT goto partida_rt
 "%UV%" run %OFFLINE% --no-sync --project "%SRC%" --with "openwakeword==0.6.0" --with pystray --with pillow --with ddgs --with kokoro-onnx --with nanobot-ai python "%~dp0jarvis_escuta.py" %*
+goto saiu
+:partida_rt
+"%RT%" "%~dp0jarvis_escuta.py" %*
+:saiu
 set "SAIDA=%errorlevel%"
 echo %date% %time% jarvis_escuta.py terminou (codigo %SAIDA%) >> "%LOG%"
 rem 13/11: o Whisper (ctranslate2/CUDA) abortou com 0xC0000409 as 09:06 e o Jarvis ficou fora do ar ate eu reabrir (3 h 45 min).
 rem Falha fatal do Windows (codigo negativo 0xC0000xxx) = reabre sozinho, no maximo 3 vezes (nao entra em laco se quebrar na partida).
 rem Sair pelo icone (codigo 0), encerrar pelo Windows ou matar o processo (codigos -1 / positivos) NAO reabrem.
+rem 26/11: "Fatal Python error: Aborted" (abort() do runtime C no Windows) sai com codigo 3, que o teste abaixo nao tratava como falha fatal.
+if "%SAIDA%"=="3" goto reabrir
 if %SAIDA% GEQ -1073000000 goto fim
+:reabrir
 if %TENTATIVAS% GEQ 3 goto fim
 set /a TENTATIVAS+=1
 echo %date% %time% reabrindo apos falha fatal: tentativa %TENTATIVAS% de 3 >> "%LOG%"

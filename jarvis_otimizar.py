@@ -43,6 +43,7 @@ PROTEGIDOS = {"explorer", "python", "pythonw", "wscript", "cscript", "svchost", 
               "ctfmon", "fontdrvhost", "audiodg", "searchapp", "msmpeng", "shellexperiencehost",
               "startmenuexperiencehost", "widgets", "lockapp", "dllhost", "backgroundtaskhost",
               "taskhostw", "openconsole",
+              "ollama app", "llama-server", "ollama_llama_server", "jarvis",   # 22/12: fechar o app do Ollama fechava o Jarvis junto (par)
               "firefox"}  # firefox é o navegador de trabalho do Gian: nunca fecha por voz
 ARQ_PROTEGIDOS = c.PASTA / "jarvis-protegidos.json"  # opcional: ["outroprograma", ...]
 
@@ -664,6 +665,9 @@ def limpar_temp(pasta: Path | str | None = None, dias: float = 1.0, prazo: float
     for atual, pastas, arquivos in os.walk(raiz, topdown=False):
         if time.time() > fim:
             break
+        rel = os.path.relpath(atual, raiz)
+        if any(parte.upper().startswith("_MEI") for parte in rel.split(os.sep)):
+            continue   # 22/12: extração de um .exe PyInstaller ABERTO (Jarvis.exe, AtualizadorApps): apagar quebra o programa em execução
         for nome in arquivos:
             p = os.path.join(atual, nome)
             try:
@@ -675,6 +679,8 @@ def limpar_temp(pasta: Path | str | None = None, dias: float = 1.0, prazo: float
             except OSError:
                 continue  # em uso ou sem permissão: segue
         for nome in pastas:
+            if nome.upper().startswith("_MEI"):
+                continue
             try:
                 os.rmdir(os.path.join(atual, nome))  # só remove se estiver vazia
             except OSError:
@@ -1185,12 +1191,8 @@ def _executar_video(acao: str, alvo: str | None, vezes: int = 1, onde: str | Non
             if not (mon_player and mon_frente and mon_player[0] != mon_frente[0]):
                 # mesma tela do jogo (ou não deu para saber): trazer o Chrome para a frente tiraria o jogo da tela
                 return "Tem um aplicativo em tela cheia na frente. Não troquei de janela."
-            # o player está em OUTRA tela: o jogo continua onde está; só preciso dar foco ao player por um instante para a tecla chegar
-            jogo = _jogo_aberto_nome()
-            if ctx is None or not c.confirmar(ctx, (f"O {jogo} está aberto na outra tela. " if jogo else "Tem um aplicativo em tela cheia na outra tela. ")
-                                              + "Para mexer no vídeo da " + ("segunda tela" if not mon_player[1] else "tela principal")
-                                              + " preciso dar foco à janela dele por um instante, e isso pode te tirar da partida. Depois devolvo o foco. Quer mesmo?"):
-                return "Ok, não mexi em nada."
+            # o player está em OUTRA tela: o jogo continua onde está; dá foco ao player por um instante, aperta a tecla e DEVOLVE o foco ao jogo
+            # 17/11: o Gian pediu "tela cheia" com o jogo aberto: EXECUTA, sem perguntar (a pergunta fazia o pedido levar ~40 s)
             devolver = frente
     try:
         if hwnd != frente:
@@ -1226,7 +1228,7 @@ def _jogo_aberto_nome() -> str:
         return ""
 
 
-_VERBO_VIDEO = r"(?:deix|colo|bot|pon|poe|ativ|lig|mud|sai|tir|volt|desativ|fa[zc]|abr|entr)\w*"
+_VERBO_VIDEO = r"(?:deix|colo|bot|pon|poe|ativ|lig|mud|sai|tir|volt|desativ|fa[zc]|fi[zs]|abr|entr)\w*"   # "fiz um tela cheia" = o Whisper ouviu "faz" assim
 _ONDE_TELA = (r"(?: (?:na|no|da|do|pra|para|pro|em)(?: (?:a|o|minha|meu))? (?:"
               r"(?:segunda|segundo|outra|outro|secundaria|secundario|principal|primeira|primeiro|2a|2o|1a|1o|dois|um|2|1) (?:tela|monitor|display)|"
               r"(?:tela|monitor|display) (?:principal|secundaria|secundario|segunda|segundo|primeira|primeiro|2|1|dois|um)))?")   # "na segunda tela", "no monitor 2": tudo ou nada

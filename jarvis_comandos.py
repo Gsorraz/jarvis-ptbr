@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -325,10 +326,10 @@ def dur_falada(seg: int) -> str:
 
 
 def _hora_dita(h: int, m: int) -> str:
-    if h == 0 and m == 0:
-        return "à meia-noite"
-    if h == 12 and m == 0:
-        return "ao meio-dia"
+    if h == 0:   # 22/12: "às 0 horas e 30 minutos" -> "à meia-noite e 30 minutos"
+        return "à meia-noite" + (f" e {m} minutos" if m else "")
+    if h == 12:
+        return "ao meio-dia" + (f" e {m} minutos" if m else "")
     base = "à uma hora" if h == 1 else f"às {h} horas"
     return base + (f" e {m} minutos" if m else "")
 
@@ -357,7 +358,32 @@ def _dll(nome: str):
     return _DLLS[nome]
 
 
+# 22/12 (revisão de segurança): pedido que veio do CELULAR (thread do servidor do app, jarvis_remoto._LOCAL.ctx) não digita, não aperta
+# Enter, não desliga/suspende, não lê a área de transferência nem a seleção e não roda comando cadastrado. A barreira fica AQUI, nas ações,
+# e não numa lista de frases (o revisor contornou a lista com "escreve ...", "manda enter", "desliga meu pc").
+MSG_SO_NO_PC = "Por segurança, isso só pela voz, aqui no computador."
+
+
+class BloqueadoNoCelular(PermissionError):
+    pass
+
+
+def pedido_do_celular() -> bool:
+    m = sys.modules.get("jarvis_remoto")
+    try:
+        return m is not None and getattr(m._LOCAL, "ctx", None) is not None  # noqa: SLF001
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def barrar_celular() -> None:
+    if pedido_do_celular() and os.environ.get("JARVIS_REMOTO_TUDO", "0") != "1":
+        raise BloqueadoNoCelular(MSG_SO_NO_PC)
+
+
 def _tecla(vk: int, vezes: int = 1) -> None:
+    if vk == VK_RETURN:
+        barrar_celular()
     u = _dll("user32")
     flags = 1 if vk in _TECLAS_ESTENDIDAS else 0
     for _ in range(vezes):
@@ -444,6 +470,7 @@ def escrever_area(texto: str) -> None:
 
 def colar_texto(texto: str) -> None:
     """Cola texto na janela em primeiro plano (Ctrl+V) e restaura a área anterior."""
+    barrar_celular()
     anterior = ler_area()
     escrever_area(texto)
     time.sleep(0.1)
@@ -506,11 +533,14 @@ def _abrir_uri(uri: str) -> None:
 
 def _desligamento(*args: str) -> int | None:
     """Roda o shutdown do Windows e devolve o código de saída (0 = deu certo)."""
+    if "/a" not in args:   # cancelar um desligamento pode vir do celular
+        barrar_celular()
     return subprocess.run(["shutdown", *args], check=False, capture_output=True,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode
 
 
 def _suspender() -> None:
+    barrar_celular()
     _dll("powrprof").SetSuspendState(0, 1, 0)
 
 
@@ -555,13 +585,36 @@ def _http(metodo: str, url: str, *, cabecalhos: dict | None = None, corpo=None,
 
 
 # ---------------------------------------------------------------- confirmação
+# ---------------------------------------------------------------- rodada = UMA fala do Gian (laço principal ou celular)
+# 30/11 (loop de 25/11: o agente tentou 8 comandos seguidos, cada um com jogo aberto perguntava "Quer mesmo?", o Gian não respondeu e a cada
+# recusa o modelo tentava outra variante): dentro de uma rodada a guarda do jogo pergunta UMA vez e depois de um "não" nada mais é tentado.
+RODADA: dict = {"ativa": False, "id": 0, "confirmacoes": 0, "negadas": 0, "guarda_jogo": None, "falhas": 0, "ts": 0.0}
+RODADA_VALIDADE_S = 150.0   # uma fala + o agente + as perguntas dela; depois disso (ou numa ação agendada/timer) a resposta guardada NÃO vale
+_LOCAL_AGENDADA = threading.local()
+
+
+def nova_rodada() -> int:
+    RODADA.update(ativa=True, id=RODADA["id"] + 1, confirmacoes=0, negadas=0, guarda_jogo=None, falhas=0, ts=time.time())
+    return RODADA["id"]
+
+
+def rodada_viva() -> bool:
+    """A rodada atual vale? (ativa, recente e não é uma ação agendada/lembrete rodando em outra thread: elas sempre perguntam do zero)"""
+    return bool(RODADA["ativa"] and time.time() - RODADA["ts"] < RODADA_VALIDADE_S and not getattr(_LOCAL_AGENDADA, "ligada", False))
+
+
 def confirmar(ctx: Contexto, pergunta: str) -> bool:
     ctx.falar(f"{pergunta} Diga sim ou não.")
     resposta = norm(ctx.ouvir() or "")
     if re.search(r"\b(?:nao|cancela|cancelar|nunca|negativo|talvez|acho|sei la|duvida)\b", resposta):
-        return False
-    return bool(re.search(r"\b(?:sim|confirmo|confirma|claro|positivo|certeza|pode sim|"
-                          r"pode (?:desligar|reiniciar|suspender|apagar|limpar|esvaziar|fazer))\b", resposta))
+        ok = False
+    else:
+        ok = bool(re.search(r"\b(?:sim|confirmo|confirma|claro|positivo|certeza|pode sim|"
+                            r"pode (?:desligar|reiniciar|suspender|apagar|limpar|esvaziar|fazer))\b", resposta))
+    RODADA["confirmacoes"] += 1
+    if not ok:
+        RODADA["negadas"] += 1   # "não" OU silêncio/não entendi: nesta rodada o Gian não aprovou
+    return ok
 
 
 def _jogo_competitivo() -> str | None:
@@ -656,9 +709,14 @@ def guarda_jogo(ctx: Contexto, o_que: str) -> bool:
         jogo = None
     if not jogo:
         return True
+    if rodada_viva() and RODADA["guarda_jogo"] is not None:
+        return bool(RODADA["guarda_jogo"])   # já respondeu nesta fala (sim ou não): não pergunta de novo
     if jogo == "Modo jogo":
-        return confirmar(ctx, f"O modo jogo está ligado e {o_que} pode te tirar da partida. Quer mesmo?")
-    return confirmar(ctx, f"{jogo} está aberto e {o_que} pode te tirar da partida. Quer mesmo?")
+        resp = confirmar(ctx, f"O modo jogo está ligado e {o_que} pode te tirar da partida. Quer mesmo?")
+    else:
+        resp = confirmar(ctx, f"{jogo} está aberto e {o_que} pode te tirar da partida. Quer mesmo?")
+    RODADA["guarda_jogo"] = resp
+    return resp
 
 
 # ---------------------------------------------------------------- modo jogo manual ("modo jogo" / "modo normal")
@@ -684,6 +742,8 @@ def _modo_jogo(f: Fala, ctx: Contexto) -> str | None:
     jogo = bool(_RE_MODO_JOGO.search(t)) or bool(_RE_VOU_JOGAR.match(t))
     if not (normal or jogo):
         return None
+    if jogo and not normal and re.search(r"\b(?:nao|nunca|sem)\b(?:\s+\w+){0,3}\s+(?:o\s+)?modo\b", t):
+        return None   # 22/12: "não ativa o modo jogo" / "não quero o modo jogo" LIGAVA o modo jogo
     if re.search(r"\b(?:qual|esta|ta|em que)\b.*\bmodo\b|\bmodo\b.*\b(?:esta|ta)\b", t) and not re.search(r"\b(?:ativ[ae]r?|lig[ae]r?|entr[ae]r?|coloc[ae]r?|mud[ae]r?|sair|sai)\b", t):
         import jarvis_hud
 
@@ -702,6 +762,52 @@ def _modo_jogo(f: Fala, ctx: Contexto) -> str | None:
         return "O modo jogo já está ligado."
     ligar_modo_jogo(True)
     return "Modo jogo ligado. Estou liberando a placa de vídeo; me chame com Hey Jarvis. Para voltar, diga: modo normal."
+
+
+_RE_ENSINAR_JOGO = re.compile(
+    r"^(?:(?:isso|esse|este|essa|aquilo)(?: aqui| ai)?(?: programa)? e (?:um )?jogo|"
+    r"(?:adiciona|adicione|guarda|guarde|registra|registre|salva|salve|cadastra|cadastre|marca|marque)(?: (?:isso|esse|este|o))?(?: aqui)?(?: como)? (?:um |o )?jogo)$")
+_RE_ESQUECER_JOGO = re.compile(
+    r"^(?:(?:esquece|esqueca|remove|remova|tira|tire|apaga|apague)(?: (?:isso|esse|este|o))?(?: aqui)? (?:da lista de )?jogos?|"
+    r"(?:isso|esse|este) nao e (?:um )?jogo)$")
+_RE_LISTAR_JOGOS = re.compile(r"^(?:quais (?:sao )?(?:os |meus )?jogos(?: que)?(?: voce)?(?: conhece| sabe| guardou)?|lista(?: de)? (?:meus )?jogos)$")
+
+
+def _jogos_ensinados(f: Fala, ctx: Contexto) -> str | None:
+    """"Isso é um jogo" (com o jogo na frente): guarda o programa para o Jarvis entrar em modo jogo SOZINHO quando ele abrir."""
+    t = f.t
+    if len(t.split()) > 7:
+        return None
+    import jarvis_hud
+
+    if _RE_LISTAR_JOGOS.match(t):
+        d = jarvis_hud.jogos_do_usuario()
+        fixos = "Helldivers 2, Rainbow Six e Cyberpunk 2077"
+        return (f"Conheço {fixos}" + (f" e, que você me ensinou, {', '.join(d.values())}." if d else ". Você ainda não me ensinou nenhum outro.")
+                + " Diga \"isso é um jogo\" com o jogo na frente para ensinar.")
+    ensinar, esquecer = bool(_RE_ENSINAR_JOGO.match(t)), bool(_RE_ESQUECER_JOGO.match(t))
+    if not (ensinar or esquecer):
+        return None
+    try:
+        import jarvis_otimizar
+
+        proc = jarvis_otimizar._processo_da_frente()   # noqa: SLF001
+    except Exception:  # noqa: BLE001
+        proc = ""
+    if not proc:
+        return "Não consegui ver qual programa está na frente. Deixe o jogo na frente e peça de novo."
+    if esquecer:
+        return (f"Pronto, {proc} não é mais um jogo para mim." if jarvis_hud.esquecer_jogo(proc)
+                else f"O {proc} não estava na minha lista de jogos.")
+    r = jarvis_hud.registrar_jogo(proc)
+    if r == "nao":
+        return f"O {proc} é um programa comum (navegador, Explorer ou parecido); não guardo como jogo. Para esse caso use: modo jogo."
+    if r == "erro":
+        return "Não consegui gravar a lista de jogos."
+    if r == "ja":
+        return f"O {proc} já era um jogo para mim."
+    return (f"Guardei {proc} como jogo. Quando ele abrir, entro em modo jogo sozinho e libero a placa de vídeo. "
+            "Para desfazer, diga: esquece esse jogo.")
 
 
 def ligar_modo_jogo(ligado: bool) -> bool:
@@ -1011,6 +1117,21 @@ def _controle(acao: str) -> str:
         return "ja"
     _tecla(VK_PLAY_PAUSA)
     return "ok"
+
+
+# 23/11: o Jarvis repetia a resposta, o Gian o cortou ("Hey Jarvis") e disse "Parar.": o comando virou a tecla de pausa e PAROU A MÚSICA dele.
+# "Parar" sozinho, até FALA_RECENTE_S depois de o Jarvis falar (ou ser cortado), é para ele se calar: não mexe na mídia. "Pausa a música" continua pausando.
+FALA_RECENTE = {"fim": 0.0}   # quando o Jarvis terminou (ou foi cortado) a última fala; marcado por jarvis_escuta.falar
+FALA_RECENTE_S = 15.0
+_RE_CALAR = re.compile(r"^(?:par[ae]r?|pare|parai|chega|ja chega|silencio|calma|espera|cala(?: a boca)?|fica quieto|quieto|(?:par[ae]r?|pare) com isso|"
+                           r"(?:para|pare|parar) ai|(?:para|pare) ai (?:jarvis|por favor))$")
+
+
+def _calar(f: Fala, ctx: Contexto) -> str | None:
+    """"Parar"/"chega" logo depois de o Jarvis falar: ele já se calou (ou se cala); NÃO pausa a música nem o vídeo."""
+    if _RE_CALAR.match(f.t) and time.time() - FALA_RECENTE["fim"] < FALA_RECENTE_S:
+        return ""
+    return None
 
 
 _RE_PAUSA = r"^(?:paus[ae]r?|par[ae]r?|pare|interromp[ae]r?)(?: (?:a|o|essa|esta))*(?: musica| spotify| som| tudo)?$"
@@ -1392,6 +1513,8 @@ def limpar_conversa(texto: str) -> str:
         if not corpo:
             continue
         nome = nome.strip()
+        if saida and not saida[-1].rstrip().endswith((".", "!", "?", "…", ":")):
+            saida[-1] = saida[-1].rstrip() + "."   # cada mensagem é uma frase: sem isto a voz emendava tudo, sem pausa
         saida.append(corpo if nome == ultimo else f"{nome}: {corpo}")
         ultimo = nome
     return " ".join(saida)
@@ -1414,12 +1537,19 @@ def partir_leitura(texto: str, limite: int = MAX_PARTE_LEITURA) -> list[str]:
     return partes
 
 
-def ler_em_partes(texto: str) -> str:
-    """Devolve a 1ª parte para falar e guarda o resto para "continua lendo"."""
+def ler_em_partes(texto: str, privado: bool = False) -> str:
+    """Devolve a 1ª parte para falar e guarda o resto para "continua lendo". privado=True: texto que o Gian selecionou/copiou (ou mensagens do
+    WhatsApp): o que for falado não vai para o log, nem para a conversa recente, nem ao modelo."""
     limpo = limpar_conversa(texto)
+    try:
+        import jarvis_fala_natural
+
+        limpo = jarvis_fala_natural.preparar_leitura(limpo)   # 22/12: abreviações, acentos que faltam, risadas (e o modelo local, quando dá)
+    except Exception:  # noqa: BLE001 (nunca deixa de ler por causa disto)
+        pass
     partes = partir_leitura(limpo)
     LEITURA["resto"], LEITURA["t"] = partes[1:], time.time()
-    LEITURA["privado"] = limpo != re.sub(r"\s+", " ", texto or "").strip() and bool(_RE_MSG_ZAP.search(texto or ""))   # texto no formato do WhatsApp
+    LEITURA["privado"] = bool(privado) or (limpo != re.sub(r"\s+", " ", texto or "").strip() and bool(_RE_MSG_ZAP.search(texto or "")))   # ou no formato do WhatsApp
     if LEITURA["privado"]:
         marcar_privado()
     if not partes:
@@ -1447,14 +1577,23 @@ def _area(f: Fala, ctx: Contexto) -> str | None:
         or re.match(r"^(resum\w*|traduz\w*|corrig\w*|reescrev\w*|melhor\w*) (?:isso|esse texto|este texto)(.*)$", t)
     if not m:
         return None
+    if pedido_do_celular() and os.environ.get("JARVIS_REMOTO_TUDO", "0") != "1":
+        return MSG_SO_NO_PC
     verbo = m.group(1)
     texto = ler_area()
     if not texto or not texto.strip():
         return "A área de transferência está vazia ou não tem texto."
     texto = texto.strip()
     if verbo.startswith(("le", "fala", "diz")):
-        return ler_em_partes(texto)
+        try:
+            import jarvis_fala_natural
+
+            jarvis_fala_natural.AVISAR["fn"] = lambda: ctx.falar("Só um instante, já te leio.")
+        except Exception:  # noqa: BLE001
+            pass
+        return ler_em_partes(texto, privado=True)   # 17/11: o jarvis-escuta.log guardava o começo do que ele lia do texto selecionado/copiado
     if verbo.startswith(("resum", "explic")):
+        marcar_privado()   # o resumo/explicação do texto do Gian também fala conteúdo dele: fica fora do log
         instr = ("Resuma ou explique o texto abaixo em até três frases curtas, em português do Brasil."
                  if verbo.startswith("resum") else
                  "Explique de forma simples o texto abaixo, em até três frases curtas, em português do Brasil.")
@@ -1635,6 +1774,10 @@ def _clima(f: Fala, ctx: Contexto) -> str | None:
     cidade = (mc.group("cidade") or "").strip()
     if cidade in ("hoje", "amanha", "agora", "aqui", "la fora"):
         cidade = ""
+    # 22/12 (revisor): "vai chover no domingo / na sexta / no fim de semana" buscava a cidade "domingo"
+    if re.fullmatch(r"(?:(?:proximo|proxima|este|esta|essa|nesse|nessa) )?(?:segunda|terca|quarta|quinta|sexta|sabado|domingo)(?: feira)?(?: que vem)?|"
+                    r"fim de semana|final de semana|feriado|semana(?: que vem)?|depois de amanha|manha|tarde|noite|madrugada", cidade):
+        cidade = ""
     cidade_pedida = bool(cidade)
     cidade = cidade or CIDADE_PADRAO
     mc = cidade_pedida and mc
@@ -1678,12 +1821,22 @@ _LEMB_LOCK = threading.RLock()
 _CTX: Contexto | None = None
 _NUM_PAL = {"um": 1, "uma": 1, "dois": 2, "duas": 2, "tres": 3, "quatro": 4, "cinco": 5, "seis": 6, "sete": 7, "oito": 8, "nove": 9, "dez": 10,
             "onze": 11, "doze": 12, "treze": 13, "catorze": 14, "quatorze": 14, "quinze": 15, "vinte": 20, "trinta": 30, "quarenta": 40,
-            "cinquenta": 50, "sessenta": 60, "noventa": 90}   # o Whisper escreve "uma hora e meia", não "1 hora e meia"
+            "cinquenta": 50, "sessenta": 60, "noventa": 90, "dezesseis": 16, "dezessete": 17, "dezoito": 18, "dezenove": 19}   # o Whisper escreve "uma hora e meia", não "1 hora e meia"
 _COMP = r"(?:meia hora|(?:\d+|" + "|".join(_NUM_PAL) + r") (?:horas?|minutos?|min|segundos?))"
 _RE_DUR = re.compile(rf"(?:\b(?:em|daqui a|daqui|dentro de|por|de) )?{_COMP}(?: e (?:meia|meio|{_COMP}))*")
 _PER = r"(?: (?:da|de|na) (manha|tarde|noite|madrugada))?"
+# 22/12 (revisor): "às 15 e 30" virava 15:00 e o lembrete ficava "e 30 de ligar"; "às oito e quinze" e "à uma e meia" não eram entendidos
+_HN = (r"(\d{1,2}|vinte e uma|vinte e um|vinte e duas|vinte e dois|vinte e tres|vinte|dezesseis|dezessete|dezoito|dezenove|treze|catorze|quatorze|"
+       r"quinze|uma|um|duas|dois|tres|quatro|cinco|seis|sete|oito|nove|dez|onze|doze)")
+_MN = (r"(\d{1,2}|(?:vinte|trinta|quarenta|cinquenta) e (?:um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove)|"
+       r"cinco|dez|quinze|vinte|trinta|quarenta|cinquenta)")
+_UMA = r"\b(?<!daqui )a (uma|1)(?: hora)?"
 _RE_ABS = [
-    (re.compile(rf"\bas (\d{{1,2}}) e meia{_PER}\b"), "meia"),
+    (re.compile(rf"\bas {_HN} e meia{_PER}\b"), "meia"),
+    (re.compile(rf"\bas {_HN} (?:horas? )?e {_MN}(?: minutos?)?{_PER}\b"), "hm"),
+    (re.compile(rf"{_UMA} e meia{_PER}\b"), "meia"),
+    (re.compile(rf"{_UMA} e {_MN}(?: minutos?)?{_PER}\b"), "hm"),
+    (re.compile(rf"{_UMA} (?:da|de|na) (manha|tarde|noite|madrugada)\b"), "h"),
     (re.compile(rf"\bas (\d{{1,2}}) (\d{{2}}){_PER}\b"), "hm"),
     (re.compile(rf"\bas (\d{{1,2}})h(\d{{2}})?{_PER}\b"), "hm"),
     (re.compile(rf"\bas (\d{{1,2}}) horas?(?: e (\d{{1,2}})(?: minutos?)?)?{_PER}\b"), "hm"),
@@ -1717,6 +1870,16 @@ def _segundos(expr: str) -> int:
     return total
 
 
+def _num_hora(s: str | None) -> int:
+    s = (s or "0").strip()
+    if s.isdigit():
+        return int(s)
+    if " e " in s:
+        a, b = s.split(" e ", 1)
+        return _NUM_PAL[a] + _NUM_PAL[b]
+    return _NUM_PAL[s]
+
+
 def _hora_absoluta(t: str, manha: bool = False):
     """(datetime, (ini, fim) do trecho em t) para 'às 15h30', 'amanhã às 8' etc."""
     for rgx, tipo in _RE_ABS:
@@ -1725,17 +1888,17 @@ def _hora_absoluta(t: str, manha: bool = False):
             continue
         per = None
         if tipo == "meia":
-            h, mi, per = int(m.group(1)), 30, m.group(2)
+            h, mi, per = _num_hora(m.group(1)), 30, m.group(2)
         elif tipo == "hm":
-            h, mi, per = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+            h, mi, per = _num_hora(m.group(1)), _num_hora(m.group(2)), m.group(3)
         elif tipo == "h":
-            h, mi, per = int(m.group(1)), 0, m.group(2)
+            h, mi, per = _num_hora(m.group(1)), 0, m.group(2)
         elif tipo == "meiodia":
             h, mi = 12, 0
         else:
             h, mi = 0, 0
-        if h > 24 or mi > 59:
-            continue
+        if h > 24 or mi > 59:   # 22/12: hora inválida dita ("às 12 e 60") não vira outra hora pela regra seguinte
+            return None
         agora = dt.datetime.now()
         dias = 2 if "depois de amanha" in t else 1 if "amanha" in t else None
         if per in ("tarde", "noite") and h < 12:
@@ -1785,7 +1948,11 @@ def _disparar_acao(item: dict, ctx: Contexto) -> None:
             if executar is None:
                 ctx.falar(f"Era hora de {item['texto']}, mas não consegui executar agora.")
                 return
-            resposta = executar(item["comando"], ctx)
+            _LOCAL_AGENDADA.ligada = True   # ação agendada: a guarda do jogo SEMPRE pergunta (não herda o "sim" de uma fala de horas atrás)
+            try:
+                resposta = executar(item["comando"], ctx)
+            finally:
+                _LOCAL_AGENDADA.ligada = False
             if resposta:
                 ctx.falar(resposta)
         log(f"Ação agendada executada: {item['texto']!r}")
@@ -1917,11 +2084,19 @@ def _lembretes(f: Fala, ctx: Contexto) -> str | None:
                 + ". ".join(p[0].upper() + p[1:] for p in partes) + ".")
     if re.match(r"^(?:cancel[ae]r?|apag[ae]r?|delet[ae]r?|remov[ae]r?|limp[ae]r?|exclu[ia]r?|par[ae]r?)"
                 r"(?: (?:todos|todas|os|as|o|a|meus|minhas|meu))* ?(?:lembretes?|timers?|alarmes?|cronometros?)$", t):
+        # 22/12 (revisor): apagava TUDO, inclusive o registro do desligamento agendado (que o Windows executava assim mesmo).
+        # "cancela o timer" apaga só os timers; o desligamento agendado só sai com "cancela o desligamento".
+        so_timer = bool(re.search(r"\b(?:timers?|cronometros?)$", t))
         with _LEMB_LOCK:
-            n = len(_LEMBRETES)
-            _LEMBRETES.clear()
+            antes = len(_LEMBRETES)
+            _LEMBRETES[:] = [x for x in _LEMBRETES if x.get("tipo") == "sistema" or (so_timer and x.get("tipo") != "timer")]
+            n = antes - len(_LEMBRETES)
+            sobrou_sistema = any(x.get("tipo") == "sistema" for x in _LEMBRETES)
             _salvar_lembretes()
-        return "Cancelei os lembretes." if n else "Você não tinha lembretes."
+        aviso = " O desligamento agendado continua; para cancelar, diga: cancela o desligamento." if sobrou_sistema else ""
+        if so_timer:
+            return ("Cancelei o timer." if n == 1 else f"Cancelei {n} timers." if n else "Você não tinha timer.") + aviso
+        return ("Cancelei os lembretes." if n else "Você não tinha lembretes.") + aviso
 
     mi = re.match(_RE_INICIO_LEMB, t)
     if not mi:
@@ -1991,6 +2166,8 @@ def _agendar_acao(f: Fala, ctx: Contexto) -> str | None:
     if len(t.split()) > 18 or re.match(_RE_INICIO_LEMB, t) or f.bruto.rstrip().endswith("?"):
         return None
     t = _RE_AGENDA_PREF.sub("", t)
+    if pedido_do_celular() and os.environ.get("JARVIS_REMOTO_TUDO", "0") != "1" and (_RE_DUR.search(t) or _hora_absoluta(t, False)):
+        return MSG_SO_NO_PC   # a ação agendada rodaria depois, na thread dos lembretes, fora da barreira do celular
     md = _RE_DUR.search(t)
     absoluto = _hora_absoluta(t, False)
     if absoluto and (not md or absoluto[1][0] <= md.start()):
@@ -2173,7 +2350,8 @@ def _resumo_com_paginas(res: list, noticias: bool) -> str:
 
 
 _RE_DEPENDE_DA_DATA = re.compile(r"(?i)\b(?:pr[óo]xim[oa]s?|hoje|agora|atual|atualmente|[úu]ltim[oa]s?|recente|amanh[ãa]|esta semana|neste momento|"
-                                 r"quando [ée]|que horas?|placar|resultado|classifica[çc][ãa]o|cota[çc][ãa]o|quanto est[áa]|como (?:est[áa]|ficou|foi))\b")
+                                 r"quando [ée]|que horas?|placar|resultado|classifica[çc][ãa]o|cota[çc][ãa]o|quanto est[áa]|como (?:est[áa]|ficou|foi)|"
+                                 r"j[áa] (?:faturou|lucrou|vendeu|arrecadou|gerou|rendeu|vendeu|custou))\b")
 
 
 def pesquisar_web_atual(consulta: str, n: int = 6) -> list:
@@ -2198,6 +2376,68 @@ def pesquisar_web_atual(consulta: str, n: int = 6) -> list:
     return saida[:n]
 
 
+PRAZO_RESUMO_PESQUISA = 20.0   # s esperando a IA resumir os resultados; passou disso, o Jarvis fala os próprios resultados (sem IA)
+
+
+MAX_RESUMOS_PRESOS = 2
+_PRESOS: list = []   # threads de resumo que estouraram o prazo e ainda esperam o modelo
+_EM_CURSO = {"n": 0}   # resumos dentro do prazo, ainda rodando (contam para o teto)
+_TRAVA_PRESOS = threading.Lock()
+
+
+class _SemIA(Exception):
+    """A IA não resumiu (demorou ou falhou). NÃO é TimeoutError: ele é um OSError e o despachante (tratar) o chamaria de "problema de rede"."""
+
+
+def _com_prazo(funcao: Callable, segundos: float):
+    """Roda funcao() com prazo. A thread que estourou fica para trás terminando o pedido (um modelo grande que ainda carrega na placa
+    termina de carregar e o próximo pedido já o encontra pronto)."""
+    saida: dict = {}
+    with _TRAVA_PRESOS:   # voz e celular podem pesquisar ao mesmo tempo: checar o teto e reservar a vaga é uma coisa só
+        _PRESOS[:] = [t_ for t_ in _PRESOS if t_.is_alive()]
+        if len(_PRESOS) + _EM_CURSO["n"] >= MAX_RESUMOS_PRESOS:   # o modelo está travado: não empilha mais pedidos nele, fala os resultados direto
+            raise _SemIA(f"a IA ainda está presa em {len(_PRESOS) + _EM_CURSO['n']} resumos anteriores")
+        _EM_CURSO["n"] += 1
+
+    def alvo() -> None:
+        try:
+            saida["r"] = funcao()
+        except BaseException as exc:  # noqa: BLE001
+            saida["e"] = exc
+
+    th = threading.Thread(target=alvo, name="resumo-pesquisa", daemon=True)
+    th.start()
+    th.join(segundos)
+    with _TRAVA_PRESOS:
+        _EM_CURSO["n"] -= 1
+        if th.is_alive():
+            _PRESOS.append(th)
+    if th.is_alive():
+        raise _SemIA(f"a IA não respondeu em {segundos:.0f}s")
+    if "e" in saida:
+        raise _SemIA(f"{type(saida['e']).__name__}: {saida['e']}")
+    return saida["r"]
+
+
+def resposta_direta(res: list, n: int = 2) -> str:
+    """Sem IA: fala o começo dos primeiros resultados (título e trecho). Plano B quando o modelo não resume a tempo (log de 19/11: a busca
+    achou os resultados em 2 s, o modelo grande ainda carregava na placa e o Jarvis disse "problema de rede ou de arquivo")."""
+    partes = []
+    for r in res[:n]:
+        titulo = re.sub(r"\s+", " ", re.sub(r"https?://\S+", " ", r.get("title") or "")).strip(" -|:")[:110]
+        corpo = re.sub(r"\s+", " ", re.sub(r"https?://\S+|[*_#`>|]+", " ", r.get("body") or "")).strip()
+        if len(corpo) > 230:
+            corpo = corpo[:230].rsplit(" ", 1)[0]
+        data = f" ({r['date'][:10]})" if r.get("date") else ""
+        if titulo and corpo:
+            partes.append(f"{titulo}{data}: {corpo}")
+        elif titulo or corpo:
+            partes.append(titulo or corpo)
+    if not partes:
+        return ""
+    return "Não consegui resumir com a IA agora, mas achei isto. " + " Outro resultado: ".join(partes)
+
+
 def responder_pesquisa(ctx: Contexto, pergunta: str, consulta: str, noticias: bool) -> str:
     """Tenta a pergunta, depois variantes dela, até uma dar resposta de verdade (máx. 3 buscas)."""
     ultima = ""
@@ -2218,7 +2458,26 @@ def responder_pesquisa(ctx: Contexto, pergunta: str, consulta: str, noticias: bo
         if atual:
             instr = (f"Hoje é {data_extenso(dt.date.today())}. " + _INSTR_PESQUISA + " A pergunta depende da data: use o resultado MAIS RECENTE "
                      "(a data vem entre parênteses), ignore o que já passou e diga a data e o horário (de Brasília) quando houver.")
-        resposta = _limpar_llm(ctx.llm(instr, f"Pergunta: {pergunta}\n\nResultados:\n{_resumo_com_paginas(res, noticias or atual)}", False))
+        try:
+            texto_busca = _resumo_com_paginas(res, noticias or atual)
+            resposta = ""
+            try:   # 1º: Gemini (rápido, não depende do modelo local carregar). Só a pergunta e os trechos públicos; sensível/"só local"/sem chave: pula
+                import jarvis_resumo_nuvem
+                resposta = _limpar_llm(jarvis_resumo_nuvem.resumir(instr, pergunta, texto_busca))
+                if resposta:
+                    log("Pesquisa: resumo pela nuvem (Gemini).")
+            except Exception:  # noqa: BLE001
+                resposta = ""
+            if not resposta:   # 2º: o modelo local, com prazo
+                resposta = _limpar_llm(_com_prazo(lambda: ctx.llm(instr, f"Pergunta: {pergunta}\n\nResultados:\n{texto_busca}", False),
+                                                  PRAZO_RESUMO_PESQUISA))
+        except _SemIA as exc:
+            log(f"Pesquisa: a IA não resumiu ({exc}); falo os resultados direto.")
+            direta = resposta_direta(res)
+            if direta:
+                return direta
+            ultima = "Achei resultados, mas não consegui resumir agora."
+            continue
         if resposta and not _RE_SEM_RESPOSTA.search(resposta):
             return resposta
         ultima = resposta or "Não consegui resumir os resultados."
@@ -2234,6 +2493,12 @@ def _pesquisa(f: Fala, ctx: Contexto) -> str | None:
     if not m.group(1).startswith("pesq") and not re.search(r"\b(?:na|pela) (?:internet|web)$", t):
         return None  # "procura meu celular" não é pesquisa na web
     consulta = re.sub(r"(?i)\s+(?:na|pela) (?:internet|web)$", "", f.original(m.start(2), m.end(2))).strip(" .,!?")
+    antes_prefixo = consulta
+    consulta = re.sub(r"(?i)^(?:(?:na|pela) (?:internet|web)|online)(?:\s*[,:;-]\s*|\s+(?=(?:quanto|quantos|quantas|qual|quais|quem|quando|onde|de onde|como|por que|porque|o que|que|se|sobre|a respeito)\b))",
+                      "", consulta).strip(" .,!?")   # "pesquisa NA INTERNET quanto o GTA 6..." (19/11): o "na internet" não é parte da busca; "internet explorer" e "online banking" ficam
+    consulta = re.sub(r"(?i)^(?:sobre|a respeito d[eoa]s?)\s+(?=\S)", "", consulta) if consulta != antes_prefixo.strip(" .,!?") else consulta   # só quando o prefixo "na internet" saiu
+    if re.fullmatch(r"(?i)(?:(?:na|pela) (?:internet|web)|online)", consulta):
+        return "O que você quer que eu pesquise?"
     # "pesquisa quanto está o dólar e me fala": o "e me fala" é para mim, não faz parte da busca
     consulta = re.sub(r"(?i)[,\s]+e\s+(?:me\s+)?(?:fala|diz|conta|responde|avisa|explica|mostra)(?:\s+(?:o\s+)?(?:resultado|valor))?$",
                       "", consulta).strip(" .,!?")
@@ -2343,7 +2608,11 @@ HANDLERS[_i_otim:_i_otim] = (jarvis_extras.HANDLERS + jarvis_pastas.HANDLERS + j
                              + jarvis_zap.HANDLERS + jarvis_diag.HANDLERS)
 HANDLERS[0:0] = jarvis_extras.HANDLERS_PRIMEIROS
 HANDLERS.extend(jarvis_extras.HANDLERS_FINAIS)   # atalhos de voz por nome: só se nenhum comando existente reconheceu a frase
-HANDLERS.insert(len(jarvis_extras.HANDLERS_PRIMEIROS), _modo_jogo)   # logo depois do "sim/não" de aprendizado e do "continua lendo": passa na frente do resto
+HANDLERS.insert(len(jarvis_extras.HANDLERS_PRIMEIROS), _modo_jogo)
+HANDLERS.insert(len(jarvis_extras.HANDLERS_PRIMEIROS) + 1, _jogos_ensinados)
+HANDLERS.insert(HANDLERS.index(_pc), jarvis_extras._abrir_noticia)   # "abre a notícia do X no Chrome": antes de abrir app/pesquisa automática (a palavra 'notícia' virava resumo falado)
+HANDLERS.insert(len(jarvis_extras.HANDLERS_PRIMEIROS) + 3, jarvis_extras._verificar_texto)   # "valida se isso que eu selecionei é verdade": antes do _pesquisa, que buscaria a frase
+HANDLERS.insert(len(jarvis_extras.HANDLERS_PRIMEIROS), _calar)   # primeiro de todos (depois do sim/não): antes de qualquer comando de mídia   # logo depois do "sim/não" de aprendizado e do "continua lendo": passa na frente do resto
 
 
 def tratar(f: Fala, ctx: Contexto) -> str | None:

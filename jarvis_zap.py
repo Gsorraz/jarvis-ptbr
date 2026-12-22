@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 import jarvis_comandos as c
+import jarvis_fala_natural as fn
 from jarvis_comandos import Contexto, Fala
 
 PASTA_WPN = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "Microsoft" / "Windows" / "Notifications"
@@ -123,14 +124,15 @@ _HORA_NO_COMECO = re.compile(r"(?i)^\s*\[\d{1,2}:\d{2}(?::\d{2})?(?:\s?[ap]\.?m\
 _ANTES_DE_HORA_REAL = {"as", "às", "ate", "até", "das", "de", "desde", "pra", "para", "por", "volta", "em", "entre", "e", "a", "ao", "depois", "antes", "umas"}
 
 
-def sem_horario(texto: str) -> str:
+def sem_horario(texto: str, ocr: bool = True) -> str:
     """Tira os horários que NÃO fazem parte da mensagem: o "[11:05, 04/11/2026]" do WhatsApp e a hora da bolha que o OCR cola no fim
     ("Oi, tudo bem? 11:05"). Mantém a hora de quem escreveu ("reunião às 14:30", "até 18:00") e o tempo de um áudio ("0:12", sozinho)."""
     t = c.limpar_conversa(texto or "")
     if re.fullmatch(r"\W*\d{1,2}:\d{2}\W*", t):
         return t.strip()   # só o tempo do áudio: descrever_corpo trata
     t = _HORA_NO_COMECO.sub("", t)
-    m = _HORA_NO_FIM.search(t)
+    # 22/12: a hora colada no fim só existe no OCR da janela (bolha). Na notificação ela é de quem escreveu ("Reunião amanhã 14:30") e fica.
+    m = _HORA_NO_FIM.search(t) if ocr else None
     if m:
         antes = (m.group("antes") or "").strip(" ,.;:!?").lower()
         if antes not in _ANTES_DE_HORA_REAL:
@@ -138,15 +140,25 @@ def sem_horario(texto: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
-def descrever_corpo(corpo: str) -> tuple[str, bool]:
+def _rotulo(corpo: str) -> str:
+    """O "rótulo" de uma notificação de mídia, sem ícone, duração e legenda: "📷 Foto: olha" -> "Foto"; "Mensagem de voz (0:12)" -> "Mensagem de voz"."""
+    if re.fullmatch(r"\W*\d{1,2}:\d{2}\W*", corpo):   # só a duração de um áudio ("🎤 0:12")
+        return re.sub(r"^[^\d]+|[^\d]+$", "", corpo)
+    cabeca = re.sub(r"\(?\b\d{1,2}:\d{2}\b\)?", "", corpo).split(":", 1)[0]
+    return re.sub(r"^[\W_]+|[\W_]+$", "", cabeca)
+
+
+def descrever_corpo(corpo: str, ocr: bool = True) -> tuple[str, bool]:
     """(texto para falar, é_midia). Rótulo curto de mídia vira "mandou uma figurinha/imagem/áudio..."; texto normal fica como está.
-    Nunca fala o horário da mensagem (sem_horario)."""
-    corpo = sem_horario((corpo or "").strip())
+    Nunca fala o horário da bolha (sem_horario; ocr=False na notificação, onde a hora no fim é de quem escreveu).
+    22/12: só é mídia se a mensagem FOR o rótulo ("Foto", "📷 Foto: legenda"); "Manda a foto" e "Vc viu o video?" são texto."""
+    corpo = sem_horario((corpo or "").strip(), ocr=ocr)
     if not corpo:
         return "mandou algo sem texto, talvez uma imagem, áudio ou figurinha", True
     if len(corpo) <= 40:
+        rotulo = _rotulo(corpo)
         for rgx, nome in _MIDIAS:
-            if rgx.search(corpo):
+            if rgx.fullmatch(rotulo):
                 resto = re.sub(r"[^\w\s,.!?áéíóúâêôãõç-]", "", corpo, flags=re.I).strip()
                 legenda = ""
                 if nome in ("uma imagem", "um vídeo", "um documento") and ":" in corpo:
@@ -246,6 +258,11 @@ def _zap(f: Fala, ctx: Contexto) -> str | None:
     if not (quer_quem or quer_lig or quer_msg or de_alguem or quer_conversa):
         return None
     recente = time.time() - ULTIMA["ts"] < 1800 and ULTIMA["itens"]
+    # 22/12 (revisor): "o que ele disse?" sobre um vídeo/reunião ia para o WhatsApp. Sem leitura recente, essa forma precisa falar do WhatsApp.
+    if (quer_msg and not (quer_quem or quer_lig or de_alguem or quer_conversa) and not recente
+            and re.match(r"^(?:e )?o que (?:ele|ela|eles|elas) ", t) and not re.search(r"\b(?:whatsapp|zap|zapzap|wpp|mensagem|msg)\b", t)):
+        return None
+    fn.AVISAR["fn"] = lambda: ctx.falar("Só um instante, já te conto.")   # modelo frio: avisa antes de esperar (o gancho é limpo pelo montar)
     dados = ler_notificacoes()
     if quer_conversa or not dados["itens"]:
         if quer_msg and not quer_quem and not recente and not VISUAL["ligado"]:
@@ -293,15 +310,8 @@ def _zap(f: Fala, ctx: Contexto) -> str | None:
     partes = []
     for nome, lista in ordem:
         lista = lista[-MAX_NO_BLOCO:]
-        falas = []
-        for k, i in enumerate(lista):
-            texto, _midia = descrever_corpo(i["corpo"])
-            falas.append(texto)
-        if len(falas) == 1:
-            partes.append(f"{nome} {falas[0]}." if falas[0].startswith("mandou") else f"{nome} disse: {falas[0]}")
-        else:
-            corpo = ". Depois: ".join(f for f in falas)
-            partes.append(f"{nome} mandou {len(falas)} mensagens. Primeiro: {corpo}")
+        falas = [descrever_corpo(i["corpo"], ocr=False) for i in lista]
+        partes.append(fn.montar(nome, falas))   # 21/12: abreviações, risadas e emojis viram fala; mensagem longa é recontada pelo modelo local
     antes = len(blocos) - len(ordem)
     mais = f" E há conversas mais antigas de {antes} pessoa{'s' if antes > 1 else ''}." if antes > 0 else ""
     return " ".join(p if p.endswith((".", "!", "?")) else p + "." for p in partes) + mais
@@ -599,10 +609,7 @@ def ler_janela(avisar: Callable | None = None) -> tuple:
 
 
 def _fala_conversa(com: str, textos: list) -> str:
-    falas = [descrever_corpo(x)[0] for x in textos]
-    if len(falas) == 1:
-        return f"{com} {falas[0]}." if falas[0].startswith("mandou") else f"{com} disse: {falas[0]}"
-    return f"{com} mandou {len(falas)} mensagens. Primeiro: " + ". Depois: ".join(falas)
+    return fn.montar(com, [descrever_corpo(x) for x in textos])
 
 
 def _zap_visual(ctx: Contexto, quer_quem, quer_lig, quer_msg, de_alguem, quer_conversa) -> str | None:

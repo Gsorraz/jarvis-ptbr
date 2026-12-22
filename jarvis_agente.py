@@ -33,11 +33,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+import jarvis_aprender
 import jarvis_comandos as cmds
 import jarvis_ia
+import jarvis_traces
 
 LIGADO_AO_INICIAR = os.environ.get("JARVIS_AGENTE", "1") != "0"
 PRAZO = float(os.environ.get("JARVIS_PRAZO_AGENTE", "25"))   # s por pedido (sem contar o tempo das ações e confirmações)
+ESPERA_VOLTA_AGENTE = 120.0   # s sem jogo antes de recarregar o modelo grande do agente na placa (o jogo pode estar só reiniciando)
 CICLO_JOGO = 60.0       # s entre conferências de "o modelo voltou à placa?" enquanto há jogo aberto
 CICLO_QUENTE = 240.0                                           # s entre os avisos ao Ollama para manter o modelo carregado
 PRAZO_PARTIDA = 120.0                                          # s para o nanobot carregar na partida
@@ -116,10 +119,14 @@ Desligar, reiniciar, suspender, apagar, limpar, digitar ou colar texto: você n�
 direto, com confirmação.
 
 CONVERSA E CONHECIMENTO: responda direto, sem ferramenta. Informação atual (preço, notícia, placar, cotação, clima de
-outro lugar): use pesquisar_na_web; ela devolve a resposta PRONTA, e você a repete ao Gian sem mudar os números.
+outro lugar), ou fato/número que você não tem certeza (faturamento, vendas, lançamentos, quem ganhou, quanto custa): CHAME
+pesquisar_na_web NA MESMA resposta; ela devolve a resposta PRONTA, e você a repete ao Gian sem mudar os números. NUNCA diga "vou
+pesquisar" sem chamar a ferramenta, e nunca diga que não tem acesso a dados: pesquise. Mas só para PERGUNTA NOVA: comentário ou reação do Gian
+("não", "ah, entendi", "valeu", "não vai cair na sexta") NÃO é pergunta: responda em uma frase, sem pesquisar e sem repetir a resposta anterior.
 O texto vem de reconhecimento de voz e pode ter erros ("Kromi" é Chrome, "code" é o VS Code). NUNCA troque o programa
 que o Gian disse por outro: se o nome não bater com nenhum conhecido, ou se o pedido de vídeo/tela cheia não estiver claro,
-pergunte em uma frase em vez de escolher um.\
+pergunte em uma frase em vez de escolher um. No máximo 2 tentativas de comando por pedido; se o Gian disse não ou nada
+funcionou, pare e diga "Pode repetir?", em vez de tentar outras variantes.\
 """
 
 LEMBRETE_VOZ = "Responda para ser FALADO: até 2 frases curtas, sem markdown, sem listas, sem emojis."
@@ -152,7 +159,7 @@ DESC_EXECUTAR = (
 
 
 # resposta de um comando que NÃO fez a ação (protegido, não achou, usuário não confirmou, jogo aberto...)
-_NEGATIVA = re.compile(r"^(?:esse eu nao|nao |ok,? nao|ok,? deixei|ok,? deixa|desculp|so posso|preciso)")
+_NEGATIVA = re.compile(r"^(?:esse eu nao|nao |ok,? nao|ok,? deixei|ok,? deixa|desculp|so posso|preciso|tem um aplicativo em tela cheia)")
 # a resposta do modelo afirma que uma ação foi feita
 _AFIRMA_ACAO = re.compile(
     r"\b(?:abri|abrindo|aberto|aberta|abertos|fechei|fechando|fechado|fechada|fechados|pausei|pausado|pausada|aumentei|"
@@ -189,6 +196,35 @@ def afirma_acao_sem_fazer(pedido: str, resposta: str, acoes_ok: int) -> bool:
     if acoes_ok > 0:
         return False
     return bool(_PEDE_ACAO.search(sem_acento(pedido)) and _AFIRMA_ACAO.search(sem_acento(resposta)))
+
+
+# 20/11: o modelo local disse "Vou pesquisar quanto o GTA 6 já faturou" e NÃO chamou a ferramenta; o Gian precisou perguntar de novo ("Qual é
+# o resultado?") e aí veio "não tenho acesso aos dados". Promessa de pesquisa sem a chamada, ou "não sei/não tenho acesso" numa PERGUNTA de fato,
+# vira a pesquisa de verdade (a mesma da ferramenta pesquisar_na_web), uma vez só.
+_PROMETE_PESQUISA = re.compile(
+    r"\b(?:vou|irei|vamos|deixa eu|deixe me|deixe-me|vou ja|ja vou|um momento|so um instante|aguarde)\b(?:\W+\w+){0,4}?\W+(?:pesquis|busc|procur|verific|consult|checar|conferir|olhar)")
+_SEM_RESPOSTA_FATO = re.compile(
+    r"\b(?:nao tenho (?:acesso|informac|dados|como)|nao sei|nao possuo|nao consigo (?:acessar|pesquisar|saber|verificar)|nao posso (?:acessar|pesquisar)|"
+    r"em tempo real|nao disponho|nao encontrei|desconheco)\b")
+_PERGUNTA_DE_FATO = re.compile(
+    r"^(?:quanto|quantos|quantas|qual|quais|quem|quando|onde|de onde|como foi|como ficou|o que (?:e|foi|aconteceu|esta acontecendo)|por que|porque)\b")
+# pergunta PESSOAL / sobre o próprio Jarvis ou o PC do Gian: nunca vai à internet ("quem é você", "qual a minha placa de vídeo")
+_PESSOAL = re.compile(r"\b(?:eu|me|meu|meus|minha|minhas|voce|voces|seu|seus|sua|suas|nosso|nossa|jarvis|pc|computador)\b")
+_RE_SENSIVEL_PESQUISA = re.compile(r"\b(?:senha|senhas|password|token|cpf|cnpj|cartao|cvv|chave (?:secreta|privada|de api|pix)|pix|conta bancaria|agencia|api key|"
+                                   r"whatsapp|zap|zapzap|wpp|mensagem|mensagens|lembrete|lembretes|agenda|compromisso|compromissos|nota fiscal|notas fiscais|nf|nfe|nfce|"
+                                   r"manager|gold|erro|rejeicao|cliente|clientes|saldo|boleto|chamado|chamados|tomticket|supabase|servidor|banco de dados|contrato)\b")
+
+
+def deveria_pesquisar(pedido: str, resposta: str, ferramentas: list) -> bool:
+    """O modelo prometeu pesquisar (ou disse que não sabe) numa pergunta de fato, e NÃO chamou pesquisar_na_web nem executar_comando?"""
+    if NOME_PESQUISAR in ferramentas or NOME_EXECUTAR in ferramentas:
+        return False
+    p, r = sem_acento(pedido or ""), sem_acento(resposta or "")
+    if not p.strip() or _RE_SENSIVEL_PESQUISA.search(p) or _PEDE_ACAO.search(p) or _PESSOAL.search(p):
+        return False
+    if _PROMETE_PESQUISA.search(r):
+        return True
+    return bool(_SEM_RESPOSTA_FATO.search(r) and _PERGUNTA_DE_FATO.search(p.strip()))
 
 
 # ------------------------------------------------------------------ execução de um comando (na thread principal)
@@ -229,7 +265,31 @@ def _parecidas(a: str, b: str) -> bool:
     return sm.find_longest_match(0, len(a), 0, len(b)).size >= 3 or sm.ratio() >= 0.75
 
 
+MAX_FALHAS_POR_PEDIDO = 2
+_FALHOU = re.compile(r"^(?:NAO_EXECUTADO|RECUSADO|ERRO)")
+
+
 def executar_comando(comando: str, ctx: "cmds.Contexto", tentar: Callable[[str], str | None],
+                     avisar: Callable[[str], None] = print, fala: str = "") -> str:
+    """Executa UM comando do catálogo (ver _executar_comando) e anota comando + STATUS para o aprendizado (jarvis_traces).
+    30/11: depois de um "não" do Gian (ou de 2 falhas) NESTE pedido, nada mais é tentado: o loop de 25/11 foi o modelo tentando 8 variantes seguidas."""
+    r = cmds.RODADA
+    if cmds.rodada_viva() and r["negadas"] >= 1:
+        avisar(f"Agente: o Gian não aprovou nada neste pedido; não tento {comando!r}.")
+        return ("NAO_EXECUTADO: O Gian não confirmou (ou disse não) neste pedido. NÃO tente outra forma nem outro programa: "
+                "diga em uma frase que não foi feito e pare.")
+    if cmds.rodada_viva() and r["falhas"] >= MAX_FALHAS_POR_PEDIDO:
+        avisar(f"Agente: {r['falhas']} comandos já falharam neste pedido; não tento {comando!r}.")
+        return ("NAO_EXECUTADO: Já falharam duas tentativas neste pedido. NÃO tente mais nada: peça ao Gian para repetir o pedido "
+                "(\"Não entendi bem. Pode repetir?\").")
+    resultado = _executar_comando(comando, ctx, tentar, avisar, fala)
+    if cmds.rodada_viva() and _FALHOU.match(resultado.lstrip()):
+        r["falhas"] += 1
+    jarvis_traces.nota_comando(comando, resultado)
+    return resultado
+
+
+def _executar_comando(comando: str, ctx: "cmds.Contexto", tentar: Callable[[str], str | None],
                      avisar: Callable[[str], None] = print, fala: str = "") -> str:
     """Valida, confirma (se fecha/bloqueia ou se o programa não bate com o que o Gian disse) e executa UM comando do
     catálogo. Devolve o texto que o modelo lê."""
@@ -245,7 +305,7 @@ def executar_comando(comando: str, ctx: "cmds.Contexto", tentar: Callable[[str],
             avisar(f"Agente: {cmd!r} NÃO confirmado pelo Gian.")
             return "NAO_EXECUTADO: Ok, não fiz isso."
     elif alvo_nao_citado(cmd, fala):
-        avisar(f"Agente: {cmd!r} não bate com o que o Gian disse ({fala!r}); peço confirmação.")
+        avisar(f"Agente: {cmd!r} não bate com o que o Gian disse ({len(fala or '')} caracteres); peço confirmação.")
         if not cmds.confirmar(ctx, f"Não tenho certeza do programa. Você quis dizer: {cmd}?"):
             return "NAO_EXECUTADO: Ok, não fiz isso."
     _marca_antes = cmds.marca_privada()
@@ -267,9 +327,9 @@ def executar_comando(comando: str, ctx: "cmds.Contexto", tentar: Callable[[str],
         return "OK: já li o conteúdo em voz alta para o Gian (ele é privado e não vem para você). Responda apenas: Pronto."
     avisar(f"Agente: executou {cmd!r} -> {_resumo_log(r) or '(sem fala)'}")
     if PRESET_ATUAL["p"] == "nuvem" and fala and not (r and _NEGATIVA.match(cmds.norm(r))):
-        try:   # a nuvem entendeu e deu certo: guarda frase -> comando para o modelo local aprender (exemplo no prompt)
-            if cmds.jarvis_extras.registrar_exemplo(fala, cmd):
-                avisar("Agente: guardei o exemplo da nuvem para o modelo local aprender.")
+        try:   # a nuvem entendeu e deu certo: PERGUNTA se guarda frase -> comando (nunca às cegas, nunca em jogo)
+            if cmds.jarvis_extras.propor_exemplo(fala, cmd):
+                avisar("Agente: vou perguntar se guardo o exemplo da nuvem para o modelo local aprender.")
         except Exception:  # noqa: BLE001
             pass
     if r and _NEGATIVA.match(cmds.norm(r)):   # "Esse eu não fecho por voz.", "Não encontrei X aberto." etc.
@@ -277,13 +337,34 @@ def executar_comando(comando: str, ctx: "cmds.Contexto", tentar: Callable[[str],
     return f"OK: {r}" if r else "OK: feito."
 
 
-def pesquisar_na_web(pergunta: str, ctx: "cmds.Contexto", avisar: Callable[[str], None] = print) -> str:
+_RE_REACAO = re.compile(r"^(?:nao|sim|ah|ahn|ai|hum|hm|ok|oi|ta|ta bom|e|entendi|legal|obrigad[oa]|valeu|mas|entao|nossa|puxa|que pena|beleza|certo|isso|poxa|eita|aham|uhum|pode ser|show|fechou|boa|bacana|tudo bem|massa|top|blz)\b")
+_RE_PEDE_BUSCA = re.compile(r"\b(?:quanto|quantos|quantas|qual|quais|quem|quando|onde|como|por ?que|o que|tem algum|tem alguma|existe|pesquis\w*|procur\w*|busc\w*|"
+                            r"me (?:diz|diga|fala|fale|conta|conte)|quero saber|sabe|previsao|placar|cotacao|preco|dolar|euro|clima|tempo|vai chover|noticias?|resultado)\b")
+_RE_E_CONTINUACAO = re.compile(r"^\w+(?: \w+)?\s+e\s")   # "valeu, e a previsão...", "ah e o placar...", "ok, e amanhã vai chover": pede mais, não é só reação
+
+
+def e_comentario(fala: str) -> bool:
+    """O Gian só REAGIU ("Não, eu não vou cair na sexta-feira.", "ah, entendi", "valeu") e não fez pergunta nova? Log 23/11: depois da resposta sobre o
+    feriado ele comentou, o modelo chamou pesquisar_na_web DE NOVO e o Jarvis repetiu a resposta toda."""
+    bruto = (fala or "").strip()
+    if not bruto or "?" in bruto:
+        return False
+    n = cmds.norm(bruto)
+    return bool(_RE_REACAO.match(n)) and not _RE_PEDE_BUSCA.search(n) and not _RE_E_CONTINUACAO.match(n)
+
+
+def pesquisar_na_web(pergunta: str, ctx: "cmds.Contexto", avisar: Callable[[str], None] = print, fala: str = "") -> str:
     """Mesma pesquisa dos comandos de voz (ddgs + resumo curto em português); devolve a resposta pronta para falar."""
     pergunta = (pergunta or "").strip()
     if not pergunta:
         return "ERRO: faltou a pergunta."
+    if e_comentario(fala):
+        avisar(f"Agente: o Gian só comentou ({len(fala or '')} caracteres); não pesquiso de novo.")
+        return ("ERRO: o Gian só fez um comentário, não uma pergunta nova. NÃO pesquise nem repita a resposta anterior: "
+                "responda em uma frase curta e natural ao comentário.")
     resposta = cmds.responder_pesquisa(ctx, pergunta, pergunta, bool(re.search(r"\bnoticias?\b", cmds.norm(pergunta))))
-    avisar(f"Agente: pesquisou {pergunta!r} -> {resposta!r}")
+    # 22/12: a pergunta e a resposta inteiras iam para o log (perguntas de saúde, nomes de clientes); fica só o tamanho
+    avisar(f"Agente: pesquisou ({len(pergunta)} caracteres) -> resposta de {len(resposta or '')} caracteres")
     return PREFIXO_PRONTO + resposta
 
 
@@ -332,6 +413,7 @@ class Ponte:
         except queue.Empty:
             return 0.0, None
         if p.cancelado:
+            p.pronto.set()   # 22/12: quem espera esse pedido não fica preso para sempre (a thread vazava)
             return 0.0, None
         t0 = time.monotonic()
         try:
@@ -431,19 +513,19 @@ def ajuste_raciocinio(modo: str) -> dict:
 
 
 def montar_config(workspace: Path = WORKSPACE, ambiente=None, modelo: str | None = None,
-                  raciocinio: str | None = None) -> dict:
+                  raciocinio: str | None = None, modelo_leve: str | None = None) -> dict:
     """config.json do nanobot, gerado a cada partida (chaves conferidas em nanobot/config/schema.py, v0.4.0)."""
     modo = ajuste_raciocinio(RACIOCINIO if raciocinio is None else raciocinio)
     presets: dict[str, dict] = {
         "local": {"provider": "ollama", "model": modelo or MODELO_LOCAL, "maxTokens": MAX_TOKENS, "contextWindowTokens": 16384,
                   "temperature": 0.2, **modo},
-        "leve": {"provider": "ollama", "model": MODELO_LEVE, "maxTokens": MAX_TOKENS, "contextWindowTokens": 8192,
+        "leve": {"provider": "ollama", "model": modelo_leve or MODELO_LEVE, "maxTokens": MAX_TOKENS, "contextWindowTokens": 8192,
                  "temperature": 0.2, **ajuste_raciocinio("none")},
     }
     providers: dict[str, dict] = {"ollama": {"apiBase": API_OLLAMA}}
     padrao = {
         "workspace": str(workspace), "modelPreset": "local", "timezone": "America/Sao_Paulo",
-        "maxToolIterations": 8, "idleCompactAfterMinutes": 0, "botName": "Jarvis", "botIcon": "",
+        "maxToolIterations": 5, "idleCompactAfterMinutes": 0, "botName": "Jarvis", "botIcon": "",
         "disabledSkills": SKILLS_DESLIGADAS,
     }
     nuvem = nuvem_disponivel(ambiente)
@@ -603,6 +685,7 @@ class Agente:
         self._tentativas_gpu = 0
         self._aviso_cpu_dado = False
         self._trava_ciclo = threading.Lock()
+        self._jogo_visto_em = 0.0
         self.pesquisar = pesquisar
         self.ponte = Ponte()
         self.modelo = modelo or MODELO_LOCAL
@@ -639,7 +722,10 @@ class Agente:
         preparar_workspace()
         servido = garantir_modelo_ollama(self.modelo, num_ctx_do_openjarvis(), self.log)
         self.servido = servido
-        config = montar_config(modelo=servido, raciocinio=self.raciocinio)
+        # 30/11: o modelo leve (jogo aberto) rodava com o contexto padrão do Ollama (4096 neste PC) e o prompt do agente (~2500 tokens fixos) estourava:
+        # "the prompt is longer than the context length" -> Jarvis mudo em jogo. Alias com o mesmo contexto do resto (16384; o 2B quase não gasta mais VRAM).
+        leve = garantir_modelo_ollama(MODELO_LEVE, num_ctx_do_openjarvis(), self.log)
+        config = montar_config(modelo=servido, raciocinio=self.raciocinio, modelo_leve=leve)
         self.nuvem = nuvem_disponivel()
         gravar_config(config)
         bot = Nanobot.from_config(config_path=CONFIG, workspace=WORKSPACE)
@@ -651,7 +737,8 @@ class Agente:
             # o lembrete de brevidade vai colado em CADA pedido: no prompt de sistema o modelo o esquecia
             if PRESET_ATUAL["p"] == "nuvem":   # para FORA do PC vai só a data e o pedido: nada de memória de fatos nem conversa recente
                 return RuntimeContextBlock(source="jarvis_hora", content=f"[Agora: {cmds.data_hora_prompt()} {LEMBRETE_VOZ}]")
-            return RuntimeContextBlock(source="jarvis_hora", content=f"[Agora: {cmds.data_hora_prompt()} {cmds.memoria_prompt()} {cmds.contexto_recente_prompt()} {cmds.lembretes_prompt()} {LEMBRETE_VOZ}]")
+            aprendido = jarvis_aprender.bloco_agente(self.fala_atual)   # até 3 pedidos parecidos já feitos (semente + aprendidos); nunca vai à nuvem
+            return RuntimeContextBlock(source="jarvis_hora", content=f"[Agora: {cmds.data_hora_prompt()} {cmds.memoria_prompt()} {cmds.contexto_recente_prompt()} {cmds.lembretes_prompt()} {aprendido} {LEMBRETE_VOZ}]")
 
         bot.runtime.add_context_provider(hora)
         return bot
@@ -712,17 +799,18 @@ class Agente:
 
     # -- estado
     # -- modelo quente: o Ollama descarrega o modelo depois de 5 min parado e a próxima fala pagava ~9 s para recarregá-lo
-    def _ciclo_quente(self) -> str:
+    def _ciclo_quente(self, forcar: bool = False) -> str:
         """Um passo: mantém o modelo carregado (30 min) ou, com Helldivers 2/Rainbow Six abertos, libera a VRAM.
         Devolve o que fez ("quente", "liberado", "jogo", "desligado", "sem-modelo") — usado só nos testes."""
         with self._trava_ciclo:   # o ciclo de 4 min e o "modo jogo"/"modo normal" dito à mão nunca descarregam/recarregam ao mesmo tempo
-            return self._ciclo_quente_travado()
+            return self._ciclo_quente_travado(forcar)
 
-    def _ciclo_quente_travado(self) -> str:
+    def _ciclo_quente_travado(self, forcar: bool = False) -> str:
         if not self.servido:
             return "sem-modelo"
         try:
             if self._jogando():
+                self._jogo_visto_em = time.time()
                 if self._descarregado_por_jogo:
                     # 10/11: a IA que interpreta o pedido (e os resumos) usa o mesmo modelo no Ollama e o recarregava na placa (6 GB) no meio do jogo,
                     # por 5 min, sem ninguém descarregar de novo. Aqui confere e libera outra vez.
@@ -737,6 +825,8 @@ class Agente:
                 self._descarregado_por_jogo = True
                 self.log("Agente: jogo aberto; liberei o modelo da placa de vídeo.")
                 return "liberado"
+            if self._descarregado_por_jogo and not forcar and time.time() - self._jogo_visto_em < ESPERA_VOLTA_AGENTE:
+                return "jogo-recente"   # o jogo acabou de fechar (ou está reiniciando): não recarrega 6 GB agora
             self._descarregado_por_jogo = False
             if not self.ligado:
                 return "desligado"
@@ -881,6 +971,20 @@ class Agente:
             # nenhum comando deu certo e o Jarvis disse por quê ("Não copio de terminal...", "Esse eu não fecho por voz."):
             # fala o motivo REAL, não a paráfrase do modelo (ele disse "não há nada selecionado" quando o motivo era o VS Code)
             r.texto = r.negativa
+        if (cmds.rodada_viva() and cmds.RODADA["falhas"] >= MAX_FALHAS_POR_PEDIDO and cmds.RODADA["negadas"] == 0 and r.acoes_ok == 0):
+            self.log(f"Agente: {cmds.RODADA['falhas']} comandos falharam sem o Gian negar; peço para repetir.")
+            r.texto = "Não entendi bem o pedido. Pode repetir?"   # (e não "Feito"/resumo de pesquisa do que ele nem pediu)
+        if self.modo != "local" and deveria_pesquisar(texto, r.texto, r.ferramentas):   # "só local, sem internet": nem a pesquisa de reserva roda
+            try:
+                self.log("Agente: o modelo prometeu pesquisar (ou disse que não sabe) sem chamar a ferramenta; pesquiso de verdade.")
+                pronta = self.pesquisar(texto)
+                if pronta.startswith(PREFIXO_PRONTO):
+                    pronta = pronta[len(PREFIXO_PRONTO):]
+                if pronta.strip() and not pronta.startswith("ERRO"):
+                    r.texto = pronta
+                    r.ferramentas = [*r.ferramentas, NOME_PESQUISAR]
+            except Exception as exc:  # noqa: BLE001 (a pesquisa extra nunca derruba a resposta que o modelo já deu)
+                self.log(f"Agente: a pesquisa de reserva falhou ({type(exc).__name__}).")
         r.texto = encurtar_para_voz(r.texto) or r.texto
         r.segundos = time.monotonic() - t0
         return r

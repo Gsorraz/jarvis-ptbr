@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import os as _os_topo
 
-_os_topo.environ["JARVIS_INDICADOR"] = "0"   # o indicador na tela é uma janela: os testes NUNCA abrem janela (jogo em tela cheia)
+_os_topo.environ["JARVIS_INDICADOR"] = "0"
+_os_topo.environ["JARVIS_FALA_IA"] = "0"   # os testes NUNCA chamam o Ollama de verdade (só com http falso, nos testes da leitura natural)
+_os_topo.environ["JARVIS_RESUMO_NUVEM"] = "0"   # os testes NUNCA falam com a nuvem (nem com a chave real do Gian)   # o indicador na tela é uma janela: os testes NUNCA abrem janela (jogo em tela cheia)
 
 import json
 import sys
@@ -51,6 +53,14 @@ import jarvis_extras as _ex_isolar  # noqa: E402
 _ex_isolar.ARQ_CORRECOES, _ex_isolar.ARQ_ATALHOS, _ex_isolar.ARQ_COMANDOS = tmp / "correcoes-padrao.json", tmp / "atalhos-padrao.json", tmp / "comandos-padrao.json"
 _ex_isolar.PASTA_ARQUIVOS = tmp / "arquivos-padrao"
 o.ARQ_NOTAS, o.ARQ_SITES = tmp / "notas.json", tmp / "sites.json"
+import jarvis_traces as _jt_isolar  # noqa: E402
+import jarvis_aprender as _ja_isolar  # noqa: E402
+import jarvis_hud as _hud_isolar  # noqa: E402
+_hud_isolar.ARQ_JOGOS = tmp / "jogos-teste.json"   # a lista de jogos ensinados também vai para a pasta temporária
+_jt_isolar.PASTA, _jt_isolar.ARQ = tmp, tmp / "traces-teste.db"   # traces e aprendizado também vão para a pasta temporária
+_ja_isolar.PASTA, _ja_isolar.ARQ = tmp, tmp / "aprendido-teste.json"
+import jarvis_instancia as _ji_isolar  # noqa: E402
+_ji_isolar.ARQ = tmp / "instancia-padrao-teste.json"   # os testes NUNCA leem nem gravam o jarvis-instancia.json real
 
 EV: list = []  # eventos de efeito no sistema
 import jarvis_pastas as jp  # noqa: E402
@@ -463,6 +473,7 @@ os.utime(velho, (antigo, antigo))
 n, tot = o.limpar_temp(pasta_lixo)
 confere("temp.limpa", n == 1 and tot == 2048 and not velho.exists() and novo.exists(), f"{n} {tot}")
 ESTADO["respostas"] = ["não"]
+_LIMPAR_TEMP_ORIGINAL = o.limpar_temp   # 22/12: guardado para o teste da pasta _MEI
 o.limpar_temp = lambda *a, **k: (_ for _ in ()).throw(AssertionError("não devia limpar"))
 confere("temp.nao", "não apaguei" in rodar("limpa os arquivos temporários"))
 o.esvaziar_lixeira = lambda: (_ for _ in ()).throw(AssertionError("não devia esvaziar"))
@@ -1185,14 +1196,14 @@ def _cenario(frase, resposta=None, frente=(500, "Cyberpunk 2077"), jogo=True, ct
 
 # jogo na tela principal, player na segunda, o Gian confirma: dá foco ao player, aperta F e DEVOLVE o foco ao jogo
 r_, x_ = _cenario("deixa em tela cheia na segunda tela", "sim")
-confere("segtela.confirma_foca_aperta_f_e_devolve_o_foco", FOCADOS == [200, 500] and EV == [("tecla", V_F, 1)], f"{r_} {FOCADOS} {EV}")
-confere("segtela.pergunta_cita_o_jogo_e_a_outra_tela", any("Cyberpunk 2077" in f_ and "segunda tela" in f_ and "Quer mesmo" in f_ for f_ in x_.falado), str(x_.falado))
-r_, x_ = _cenario("deixa em tela cheia na segunda tela", "não")
-confere("segtela.nao_confirma_nao_mexe", not FOCADOS and not EV and r_ == "Ok, não mexi em nada.", f"{r_} {FOCADOS} {EV}")
+confere("segtela.executa_direto_foca_aperta_f_e_devolve_o_foco", FOCADOS == [200, 500] and EV == [("tecla", V_F, 1)], f"{r_} {FOCADOS} {EV}")
+confere("segtela.nao_pergunta_nada_com_jogo_aberto", not x_.falado and r_ in ("", None), f"{r_!r} {x_.falado}")
+r_, x_ = _cenario("deixa em tela cheia na segunda tela", "não")   # mesmo que o Gian dissesse "não": não há pergunta, o pedido é dele
+confere("segtela.nao_ha_pergunta_para_negar", FOCADOS == [200, 500] and EV == [("tecla", V_F, 1)] and not x_.falado, f"{r_!r} {FOCADOS} {EV} {x_.falado}")
 r_, _x = _cenario("sai da tela cheia da segunda tela", "sim")
 confere("segtela.sair_tambem_devolve_o_foco", FOCADOS == [200, 500] and EV == [("tecla", o.VK_ESC, 1)], f"{FOCADOS} {EV}")
 FOCADOS.clear(); EV.clear(); FRENTE["v"] = (500, "Cyberpunk 2077"); c._tela_cheia = lambda: True
-confere("segtela.sem_ctx_nao_mexe", o._executar_video("tela_cheia", None, onde="segunda") == "Ok, não mexi em nada." and not FOCADOS and not EV)
+confere("segtela.sem_ctx_executa_do_mesmo_jeito", o._executar_video("tela_cheia", None, onde="segunda") == "" and FOCADOS == [200, 500] and EV == [("tecla", V_F, 1)], f"{FOCADOS} {EV}")
 # o player está no MESMO monitor do jogo: recusa como sempre (trazer o Chrome tiraria o jogo da tela)
 MON[200] = (11, False)
 r_, _x = _cenario("deixa em tela cheia na segunda tela", "sim")
@@ -1222,6 +1233,7 @@ confere("segtela.player_ja_na_frente_so_aperta_f", not FOCADOS and EV == [("tecl
 import inspect as _insp_st
 _src_v = _insp_st.getsource(o._video)
 confere("segtela.video_passa_a_tela_e_o_ctx", "onde=_qual_tela(t), ctx=ctx" in _src_v)
+confere("segtela.codigo_nao_tem_mais_a_pergunta", "Quer mesmo" not in _insp_st.getsource(o._executar_video) and "c.confirmar" not in _insp_st.getsource(o._executar_video))
 _src_ex = _insp_st.getsource(o._executar_video)
 confere("segtela.devolve_o_foco_depois_da_tecla", _src_ex.index("_focar(hwnd)") < _src_ex.index("_focar(devolver)") and "devolver = frente" in _src_ex and "finally:" in _src_ex)
 # o foco volta ao jogo mesmo se a tecla falhar ou o player não tiver atalho para a ação (apontado pelo Tester)
@@ -1666,6 +1678,11 @@ AVISOS: list = []
 INICIADOS: list = []
 lan.aviso = lambda texto, titulo="Jarvis", segundos=8: AVISOS.append(texto)
 lan.iniciar = lambda vbs: INICIADOS.append(vbs)
+CARTOES_V: list = []
+lan.mostrar_ja_aberto = lambda d: CARTOES_V.append("ja_aberto") or "ok"      # (v1.1.0: cartão no lugar da caixa; os testes NUNCA abrem janela)
+lan.mostrar_abertura = lambda desde, modo="abrindo": CARTOES_V.append("abrindo")
+lan.jogo_ou_tela_cheia = lambda: False
+lan.avisar_silencioso = lambda: CARTOES_V.append("silencio")
 fake_local = tmp / "local"
 (fake_local / "OpenJarvis" / "bin").mkdir(parents=True)
 os.environ["LOCALAPPDATA"] = str(fake_local)
@@ -1674,13 +1691,13 @@ confere("launcher.pasta_bin", lan.pasta_bin() == fake_local / "OpenJarvis" / "bi
 lan.ja_aberto = lambda nome=lan.MUTEX_JARVIS: True
 (fake_local / "OpenJarvis" / "bin" / "jarvis-escuta-oculto.vbs").write_text("x", "utf-8")
 rc = lan.main()
-confere("launcher.ja_aberto_nao_abre_outro", rc == 0 and not INICIADOS and AVISOS == [lan.MSG_JA_ABERTO], f"{rc} {INICIADOS} {AVISOS}")
+confere("launcher.ja_aberto_nao_abre_outro", rc == 0 and not INICIADOS and CARTOES_V == ["ja_aberto"] and not AVISOS, f"{rc} {INICIADOS} {CARTOES_V} {AVISOS}")
 # fechado e instalado: abre o .vbs certo e avisa
-AVISOS.clear()
+AVISOS.clear(); CARTOES_V.clear()
 lan.ja_aberto = lambda nome=lan.MUTEX_JARVIS: False
 rc = lan.main()
 confere("launcher.abre", rc == 0 and INICIADOS == [fake_local / "OpenJarvis" / "bin" / "jarvis-escuta-oculto.vbs"]
-        and AVISOS == [lan.MSG_ABRINDO], f"{rc} {INICIADOS} {AVISOS}")
+        and CARTOES_V == ["abrindo"] and not AVISOS, f"{rc} {INICIADOS} {CARTOES_V} {AVISOS}")
 # não instalado: avisa, não tenta abrir
 AVISOS.clear(); INICIADOS.clear()
 (fake_local / "OpenJarvis" / "bin" / "jarvis-escuta-oculto.vbs").unlink()
@@ -1836,6 +1853,7 @@ confere("whisper.falha_nao_derruba", je.ajustar_vocabulario(_SttQuebrado()) is F
 import io  # noqa: E402
 
 import jarvis_stt as st_  # noqa: E402
+st_.ESPERA_VOLTA_S = 0.0   # 14/11: os testes antigos testam a mecânica da troca; a espera de 120 s tem testes próprios (sttespera.*)
 import soundfile as _sf  # noqa: E402
 
 
@@ -2370,6 +2388,7 @@ import os as _os  # noqa: E402
 import threading as _thr  # noqa: E402
 
 import jarvis_agente as ag  # noqa: E402
+ag.ESPERA_VOLTA_AGENTE = 0.0   # idem (agespera.*)
 
 ag.ARQ_MODO = tmp / "modo_agente.json"   # os testes não leem nem gravam o modo real do usuário
 _os.environ.pop("JARVIS_AGENTE_MODO", None)
@@ -2823,7 +2842,7 @@ for proibido_ in ["subprocess", "os.system", "os.startfile", "shutil.rmtree", "c
 confere("agente.executa_so_por_tentar_comando", "jarvis_ia.validar([comando])" in _fonte_ag and "_PEDE_CONFIRMACAO" in _fonte_ag)
 _fonte_esc = _insp.getsource(je)
 confere("escuta.agente_na_etapa_3_com_reserva", "agente.disponivel()" in _fonte_esc and "uso a conversa simples" in _fonte_esc
-        and _fonte_esc.index("agente.perguntar(texto)") < _fonte_esc.index("gerar_com_prazo(motor, mensagens, modelo_ia"))
+        and _fonte_esc.index("agente.perguntar(texto)") < _fonte_esc.index("gerar_com_prazo(motor, mensagens, modelo_do_momento()"))
 confere("escuta.agente_executa_pelo_tentar_comando", "jarvis_agente.executar_comando(c, jarvis_remoto.ctx_da_vez(ctx), lambda x: tentar_comando(x, jarvis_remoto.ctx_da_vez(ctx))" in _fonte_esc)
 confere("escuta.agente_na_bandeja", "_alternar_agente" in _fonte_esc and "Agente com ferramentas" in _fonte_esc)
 confere("escuta.regras_e_ia_continuam_na_frente", _fonte_esc.index("feito = interpretar(texto, ctx)") < _fonte_esc.rindex("agente.perguntar(texto)"))
@@ -3455,6 +3474,7 @@ confere("agente.erro_comum_nao_repete", not repetiu_h)
 CH_Q: list = []
 _http_antes_q = ag._http_json
 ag._http_json = lambda metodo, caminho, corpo=None, prazo=0: CH_Q.append((caminho, corpo)) or {}
+ag.ESPERA_VOLTA_AGENTE = 0.0   # o módulo foi recarregado mais acima: zera de novo (os testes agespera.* testam a espera de verdade)
 jogo_q = {"v": False}
 a_q, _ = _agente([_simples("a")], jogo_aberto=lambda: jogo_q["v"])
 confere("quente.sem_modelo_nao_faz_nada", a_q._ciclo_quente() == "sem-modelo" and CH_Q == [])
@@ -3465,9 +3485,11 @@ confere("quente.jogo_aberto_libera_a_placa", a_q._ciclo_quente() == "liberado" a
 CH_Q.clear()
 confere("quente.jogo_aberto_libera_so_uma_vez", a_q._ciclo_quente() == "jogo" and CH_Q == [("/api/ps", None)], str(CH_Q))   # só LÊ o estado: não descarrega de novo à toa
 jogo_q["v"] = False
-confere("quente.jogo_fechou_volta_a_manter", a_q._ciclo_quente() == "quente" and not a_q._descarregado_por_jogo)
+_r_q = a_q._ciclo_quente()
+confere("quente.jogo_fechou_volta_a_manter", _r_q == "quente" and not a_q._descarregado_por_jogo, f"{_r_q} visto_em={a_q._jogo_visto_em} espera={ag.ESPERA_VOLTA_AGENTE} desc={a_q._descarregado_por_jogo}")
 a_q.ligado = False; CH_Q.clear()
-confere("quente.agente_desligado_nao_carrega", a_q._ciclo_quente() == "desligado" and CH_Q == [])
+_r_q = a_q._ciclo_quente()
+confere("quente.agente_desligado_nao_carrega", _r_q == "desligado" and CH_Q == [], f"{_r_q} {CH_Q}")
 a_q.ligado = True
 
 
@@ -3476,7 +3498,8 @@ def _http_quebra(metodo, caminho, corpo=None, prazo=0):
 
 
 ag._http_json = _http_quebra
-confere("quente.ollama_fora_nao_derruba", a_q._ciclo_quente().startswith("erro"))
+_r_q = a_q._ciclo_quente()
+confere("quente.ollama_fora_nao_derruba", _r_q.startswith("erro"), _r_q)
 ag._http_json = _http_antes_q
 confere("quente.ciclo_de_4_min", ag.CICLO_QUENTE == 240.0 and "agente-quente" in _insp.getsource(ag.Agente.iniciar))
 
@@ -3615,8 +3638,88 @@ def _jogo_depois():
 
 r_, tr_, _r, _m = _rodar_chamada(bl_, [], jogo_aberto=_jogo_depois)
 confere("chamada.jogo_abre_no_meio_da_espera", r_ is None and len(chamadas_j) >= 2, str(chamadas_j))
+# 18/11: com jogo aberto a escuta por "Jarvis" continua em versão LEVE (só falas curtas, limite por minuto menor)
+_JOGO = lambda: "Helldivers 2"  # noqa: E731
+r_, tr_, _r, msgs_ = _rodar_chamada(FALA, ["Jarvis"], jogo_aberto=_JOGO, continuar_em_jogo=True)
+confere("chamada.em_jogo_leve_acorda_com_so_jarvis", r_ == "" and len(tr_) == 1, f"{r_!r} {len(tr_)}")
+confere("chamada.em_jogo_leve_avisa_uma_vez", sum("sigo ouvindo" in m_ for m_ in msgs_) == 1, str(msgs_))
+r_, tr_, _r, _m = _rodar_chamada(FALA, ["Jarvis, tela cheia"], jogo_aberto=_JOGO, continuar_em_jogo=True)
+confere("chamada.em_jogo_leve_aceita_nome_e_comando", r_ == "tela cheia", repr(r_))
+_CURTA_3S = _silencio(14) + _voz(32) + _silencio(12)   # ~2,6 s de fala: cabe
+r_, tr_, _r, _m = _rodar_chamada(_CURTA_3S, ["Jarvis, abre o chrome"], jogo_aberto=_JOGO, continuar_em_jogo=True)
+confere("chamada.em_jogo_leve_fala_de_2s_cabe", r_ == "abre o chrome" and len(tr_) == 1, f"{r_!r} {len(tr_)}")
+_LONGA = _silencio(14) + _voz(90) + _silencio(12)   # ~7 s de fala: longa demais para ser chamada
+r_, tr_, _r, _m = _rodar_chamada(_LONGA, ["Jarvis"], jogo_aberto=_JOGO, continuar_em_jogo=True)
+confere("chamada.em_jogo_leve_fala_longa_nao_e_transcrita", tr_ == [] and r_ is None, f"{len(tr_)} {r_!r}")
+r_, tr_, _r, _m = _rodar_chamada(_LONGA + _voz(10) + _silencio(12), ["Jarvis"], jogo_aberto=_JOGO, continuar_em_jogo=True)
+confere("chamada.em_jogo_leve_depois_da_longa_ainda_acorda_e_nao_transcreve_a_sobra", r_ == "" and len(tr_) == 1, f"{r_!r} {len(tr_)}")
+_MUITAS_J = _silencio(14)
+for _ in range(35):
+    _MUITAS_J += _voz(10) + _silencio(12)
+r_, tr_, _r, msgs_ = _rodar_chamada(_MUITAS_J, ["conversa"] * 60, relogio=lambda: 1000.0, jogo_aberto=_JOGO, continuar_em_jogo=True)
+confere("chamada.em_jogo_leve_limite_de_20_por_minuto_mais_a_reserva_curta", len(tr_) == ch.MAX_POR_MINUTO_JOGO + ch.RESERVA_CURTA == 30 and any("muita fala" in m_ for m_ in msgs_), f"{len(tr_)}")
+r_, tr_, _r, _m = _rodar_chamada(_LONGA, ["Jarvis"], jogo_aberto=lambda: None, continuar_em_jogo=True)
+# achado do Tester (18/11): ruído contínuo alto em jogo não pode prender a escuta (o descarte também aprende o piso)
+_RUIDO_J = _silencio(14) + _voz(3000, nivel=1200) + _silencio(30) + _voz(10) + _silencio(12)
+r_, tr_, _r, _m = _rodar_chamada(_RUIDO_J, ["Jarvis oi"] + [""] * 50, jogo_aberto=_JOGO, continuar_em_jogo=True)
+confere("chamada.em_jogo_ruido_continuo_nao_prende_a_escuta", r_ == "oi" and len(tr_) <= 6, f"{r_!r} {len(tr_)}")
+confere("chamada.descarte_aprende_o_piso_do_ruido", "soma_d / blocos_d" in _insp.getsource(ch.ouvir_chamada))
+confere("chamada.sem_jogo_fala_longa_continua_valendo_como_antes", len(tr_) == 1, str(len(tr_)))
+r_, tr_, _r, _m = _rodar_chamada(FALA, ["Jarvis"], jogo_aberto=_JOGO)
+confere("chamada.em_jogo_sem_o_modo_leve_continua_devolvendo_none", r_ is None and tr_ == [])
+_fonte_j = _insp.getsource(je)
+confere("chamada.escuta_liga_o_modo_leve_por_padrao", 'VOZ_EM_JOGO = os.environ.get("JARVIS_VOZ_EM_JOGO", "1") != "0"' in _fonte_j and "continuar_em_jogo=VOZ_EM_JOGO" in _fonte_j and je.VOZ_EM_JOGO is True)
+confere("chamada.espera_voltou_a_5s_com_gravador_adaptativo", je.ESPERA_PRIMEIRA == 5.0 and "gravar_fala_agora(ESPERA_SEGUIDA if seguir else ESPERA_PRIMEIRA, PAUSA_FIM_FALA, usar_sessao=not seguir" in _fonte_j)
+confere("chamada.continuacao_continua_com_3s", je.ESPERA_SEGUIDA == 3.0)
+confere("chamada.escuta_nao_usa_mais_o_limite_fixo_500", "record_until_silence(silence_seconds=PAUSA_FIM_FALA" not in _fonte_j.split("def gravar_fala_agora")[1].split("def ouvir()")[1].split("ctx = cmds.Contexto")[0])
+# 19/11: gravador adaptativo (a voz do Gian quase nunca passava do limite fixo 500 e a gravação esperava os 5 s inteiros em 42% das vezes)
+_VOZ_BAIXA = lambda n: [(np.random.default_rng(11).standard_normal(ch.BLOCO) * 120).astype(np.int16) for _ in range(n)]  # noqa: E731  (nível ~120: abaixo de 500)
+_t0g = time.time()
+_wav = ch.gravar_fala(iter(_silencio(10, nivel=3) + _VOZ_BAIXA(20) + _silencio(40, nivel=3)), espera_inicio=5.0, silencio_fim=1.2, piso_inicial=3.0)
+confere("gravar.voz_baixa_acha_o_fim_da_fala", _wav is not None and 20 * ch.BLOCO * 2 <= len(_wav) - 44 <= 60 * ch.BLOCO * 2, f"{None if _wav is None else len(_wav)}")
+_n_lidos = {"n": 0}
+
+
+def _conta(blocos_):
+    for b_ in blocos_:
+        _n_lidos["n"] += 1
+        yield b_
+
+
+_wav = ch.gravar_fala(_conta(iter(_silencio(10, nivel=3) + _VOZ_BAIXA(20) + _silencio(400, nivel=3))), espera_inicio=5.0, silencio_fim=1.2, piso_inicial=3.0)
+confere("gravar.para_1_2s_depois_da_fala_e_nao_espera_os_5s", _n_lidos["n"] < 10 + 20 + 25, str(_n_lidos["n"]))
+confere("gravar.ninguem_falou_devolve_none_sem_esperar_mais_que_o_prazo", ch.gravar_fala(iter(_silencio(400, nivel=3)), espera_inicio=2.0, silencio_fim=1.2, piso_inicial=3.0) is None)
+_n_lidos["n"] = 0
+ch.gravar_fala(_conta(iter(_silencio(400, nivel=3))), espera_inicio=2.0, silencio_fim=1.2, piso_inicial=3.0)
+confere("gravar.prazo_de_espera_e_respeitado", _n_lidos["n"] <= int(2.0 * ch.TAXA / ch.BLOCO) + 2, str(_n_lidos["n"]))
+confere("gravar.estalo_curto_inicial_nao_conta_como_fala", ch.gravar_fala(iter(_voz(1) + _silencio(80, nivel=3)), espera_inicio=2.0, silencio_fim=1.2, piso_inicial=3.0) is None)
+confere("gravar.descarta_o_eco_dos_primeiros_blocos", ch.gravar_fala(iter(_voz(2) + _silencio(80, nivel=3)), espera_inicio=2.0, silencio_fim=1.2, piso_inicial=3.0) is None)
+_wav = ch.gravar_fala(iter(_silencio(4, nivel=3) + _voz(300) ), espera_inicio=5.0, silencio_fim=1.2, max_s=4.0, piso_inicial=3.0)
+confere("gravar.teto_de_duracao", _wav is not None and len(_wav) - 44 <= int(4.0 * ch.TAXA / ch.BLOCO) * ch.BLOCO * 2 + 100, str(len(_wav)))
+confere("gravar.ganho_faz_voz_baixa_passar_em_sala_barulhenta", ch.gravar_fala(iter(_silencio(10, nivel=40) + _VOZ_BAIXA(20) + _silencio(40, nivel=40)), espera_inicio=5.0, silencio_fim=1.2, piso_inicial=40.0) is None
+        and ch.gravar_fala(iter(_silencio(10, nivel=40) + _VOZ_BAIXA(20) + _silencio(40, nivel=40)), espera_inicio=5.0, silencio_fim=1.2, ganho=lambda: 2.0, piso_inicial=40.0) is not None)
+confere("gravar.nao_imprime_nada_e_nao_grava_arquivo", "print(" not in _insp.getsource(ch.gravar_fala) and "write" not in _insp.getsource(ch.gravar_fala).replace("writeframes", ""))
+confere("gravar.escuta_cai_no_padrao_se_o_microfone_falhar", "Gravação adaptativa indisponível" in _fonte_j and "return record_until_silence(silence_seconds=silencio, startup_silence_seconds=espera)" in _fonte_j)
+confere("gravar.sem_fala_nao_transcreve", "if audio is not None else \"\"" in _fonte_j and "if audio is None:" in _fonte_j)
+# 19/11: recusa de tela cheia conta como NÃO executado (o modelo dizia "Feito" depois de "Tem um aplicativo em tela cheia na frente...")
+for _rec in ["Tem um aplicativo em tela cheia na frente. Não mexi em nada.", "Tem um aplicativo em tela cheia na frente. Não troquei de janela."]:
+    confere(f"agente.recusa_de_tela_cheia_e_negativa[{_rec[:30]}]", bool(ag.re.match(ag._NEGATIVA, c.norm(_rec))) if hasattr(ag, "re") else False, _rec)
+_rr = ag.executar_comando("sai da tela cheia", Ctx(), lambda x_: "Tem um aplicativo em tela cheia na frente. Não troquei de janela.", lambda m_: None, "sai da tela cheia")
+confere("agente.recusa_de_tela_cheia_vira_NAO_EXECUTADO", _rr.startswith("NAO_EXECUTADO"), _rr)
+# frases mal ouvidas viram o comando certo
+for _fr in ["fiz um tela cheia", "faz um tela cheia", "coloca em tela cheio", "fiz o vídeo em tela cheia", "o vídeo em telacheia"]:
+    _x = je.corrigir_fala(_fr)
+    confere(f"tela_cheia.mal_ouvida[{_fr}]", "tela cheia" in c.norm(_x), _x)
+# achado do Tester (19/11): correções globais não podem corromper frases normais
+for _ok in ["a praia la cheia de gente hoje", "a tela chega a travar", "a tela chega amanhã", "o estádio estava la cheio"]:
+    confere(f"tela_cheia.nao_corrompe_frase_normal[{_ok}]", je.corrigir_fala(_ok) == _ok, je.corrigir_fala(_ok))
+confere("gravar.estalo_de_160ms_nao_vira_fala", ch.gravar_fala(iter(_silencio(4, nivel=3) + _voz(2) + _silencio(80, nivel=3)), espera_inicio=2.0, silencio_fim=1.2, piso_inicial=3.0) is None)
+confere("gravar.palavra_curta_de_320ms_vira_fala", ch.gravar_fala(iter(_silencio(4, nivel=3) + _voz(4) + _silencio(40, nivel=3)), espera_inicio=2.0, silencio_fim=1.2, piso_inicial=3.0) is not None)
+EV.clear()
+_r_fiz = rodar("fiz um tela cheia")
+confere("tela_cheia.fiz_um_tela_cheia_e_comando_local", _r_fiz is not None, str(_r_fiz))
 # ganho de sensibilidade: voz baixa só vira fala com ganho
-BAIXA = _silencio(14) + _voz(10, nivel=100) + _silencio(12)
+BAIXA = _silencio(14, nivel=1) + _voz(10, nivel=40) + _silencio(12, nivel=1)   # 2/12: microfone silencioso (limite 60) e voz 40: só passa com ganho
 r_, tr_, _r, _m = _rodar_chamada(BAIXA, ["Jarvis"])
 confere("chamada.voz_baixa_sem_ganho_nao_acorda", tr_ == [] and r_ is None, str(len(tr_)))
 r_, tr_, _r, _m = _rodar_chamada(BAIXA, ["Jarvis"], ganho=lambda: 3.0)
@@ -3627,10 +3730,10 @@ r_, tr_, _r, _m = _rodar_chamada(RUIDO, ["", "", "", "", "", ""])
 confere("chamada.ruido_constante_nao_prende_a_transcricao", len(tr_) <= 2, f"{len(tr_)} transcrições")
 # limite por minuto
 FALAS_MUITAS = _silencio(14)
-for _ in range(30):
+for _ in range(45):
     FALAS_MUITAS += _voz(10) + _silencio(12)
-r_, tr_, _r, msgs_ = _rodar_chamada(FALAS_MUITAS, ["conversa"] * 40, relogio=lambda: 1000.0)
-confere("chamada.limite_por_minuto", len(tr_) == ch.MAX_POR_MINUTO and any("muita fala" in m_ for m_ in msgs_), f"{len(tr_)} {msgs_}")
+r_, tr_, _r, msgs_ = _rodar_chamada(FALAS_MUITAS, ["conversa"] * 60, relogio=lambda: 1000.0)
+confere("chamada.limite_por_minuto", len(tr_) == ch.MAX_POR_MINUTO + ch.RESERVA_CURTA and any("muita fala" in m_ for m_ in msgs_), f"{len(tr_)} {msgs_}")
 # a transcrição falhar não derruba
 def _quebra(wav):
     raise RuntimeError("sem modelo")
@@ -3814,7 +3917,7 @@ EVS.clear()
 _rodar_chamada(_silencio(14) + _voz(2) + _silencio(12), [], depurar=EVS.append)
 confere("diag.evento_fala_curta", [e_["tipo"] for e_ in EVS] == ["fala_curta"], str(EVS))
 EVS.clear()
-QUASE = _silencio(14) + _voz(8, nivel=130) + _silencio(30)   # ~ 0,4 a 1,0 do limite: voz fraca demais para começar uma fala
+QUASE = _silencio(14) + _voz(8, nivel=70) + _silencio(30)   # ~ 0,4 a 1,0 do limite: voz fraca demais para começar uma fala
 _rodar_chamada(QUASE, [], depurar=EVS.append)
 confere("diag.evento_quase_quando_a_voz_chega_perto_do_limite", any(e_["tipo"] == "quase" and 0 < e_["rms"] < e_["limite"] for e_ in EVS), str(EVS))
 EVS.clear()
@@ -3867,7 +3970,7 @@ _t_ = jc.testar_gravacao(_g_alta, lambda wav: _ouvidos.append(1) or "Jarvis")
 confere("calib.voz_normal_acorda_nos_tres_niveis", all(_t_["niveis"][n]["acordou"] and _t_["niveis"][n]["detectou"] for n in jc.NIVEIS) and _t_["texto"] == "Jarvis", str(_t_))
 confere("calib.transcreve_uma_vez_so_mesmo_testando_tres_niveis", len(_ouvidos) == 1, str(len(_ouvidos)))
 confere("calib.mede_o_nivel_e_o_pico_da_voz", 1500 < _t_["rms"] < 3500 and _t_["pico"] > _t_["rms"], f"{_t_['rms']} {_t_['pico']}")
-_g_baixa = _silencio(8) + _voz(10, nivel=100) + _silencio(14)
+_g_baixa = _silencio(8) + _voz(10, nivel=55) + _silencio(14)
 _t_ = jc.testar_gravacao(_g_baixa, lambda wav: "Jarvis")
 confere("calib.voz_baixa_so_acorda_com_mais_sensibilidade", _t_["niveis"]["normal"] == {"detectou": False, "acordou": False}
         and _t_["niveis"]["alta"]["acordou"] and _t_["niveis"]["maxima"]["acordou"], str(_t_["niveis"]))
@@ -3948,8 +4051,11 @@ confere("ind.padrao_nao_fica_fixo_no_desktop", hud_.PADRAO_INDICADOR["modo"] == 
 confere("ind.menu_da_bandeja_tem_os_3_modos", "_indicador_modo" in _insp.getsource(je) and "NOMES_MODO_IND" in _insp.getsource(je) and "MODOS_INDICADOR" in _insp.getsource(je))
 confere("ind.thread_so_nao_existe_com_modo_nunca_e_hud_desligado", "self.ind[\"modo\"] != \"nunca\"" in _insp.getsource(hud_.Hud.__init__))
 # limite adaptativo: microfone muito silencioso deixa a voz baixa passar
-confere("piso.limite_com_ruido_normal_e_220", ch.limite_efetivo(50) == 220.0 and ch.limite_efetivo(20) == 220.0 and ch.limite_efetivo(100) == 300.0)
-confere("piso.limite_com_microfone_silencioso_desce_a_60", ch.limite_efetivo(5) == 60.0 and ch.limite_efetivo(2) == 60.0 and 60.0 < ch.limite_efetivo(10) < 220.0)
+confere("piso.limite_com_ruido_normal_e_220", ch.limite_efetivo(50) == 220.0 and ch.limite_efetivo(44) == 220.0 and ch.limite_efetivo(100) == 300.0 and ch.limite_efetivo(300) == 900.0)
+# 2/12 (noite): com piso 18-25 o limite voltava a 220 e a voz do Gian (115-180 no log) não passava; agora o limite mínimo é 5x o piso
+confere("piso.voz_baixa_do_gian_passa_com_piso_de_jogo", all(ch.limite_efetivo(p_) < 115 for p_ in (7.2, 10, 18.3, 20)) and ch.limite_efetivo(25) < 140 and ch.FATOR_MINIMO == 5.0)
+confere("piso.limite_nunca_passa_de_220_com_ruido_baixo", all(ch.limite_efetivo(p_) <= 220.0 for p_ in (0, 1, 5, 10, 20, 30, 40, 44)))
+confere("piso.limite_com_microfone_silencioso_desce_a_60", ch.limite_efetivo(5) == 60.0 and ch.limite_efetivo(2) == 60.0 and 60.0 < ch.limite_efetivo(15) < 220.0)
 confere("piso.sempre_pelo_menos_3x_o_ruido", all(ch.limite_efetivo(p_) >= 3 * p_ for p_ in (1, 5, 20, 50, 100, 300, 800)))
 VOZ_DO_GIAN = _silencio(20, nivel=1) + _voz(10, nivel=95) + _silencio(14, nivel=1)   # ruído ~0 e voz em ~-51 dB (nível 95 de 32768)
 r_, tr_, _r, _m = _rodar_chamada(VOZ_DO_GIAN, ["Jarvis"], ganho=lambda: 2.0)
@@ -3962,7 +4068,7 @@ confere("piso.com_chiado_de_fundo_o_limite_continua_alto", tr_ == [], f"{r_!r} {
 _est: dict = {}
 ch.ouvir_chamada(iter(_silencio(40, nivel=3)), lambda w: "", estado=_est)
 confere("piso.guarda_o_ruido_medido_para_a_proxima_espera", 1.0 <= _est["piso"] < 20.0, str(_est))
-r_, tr_, _r, _m = _rodar_chamada(_voz(10, nivel=95) + _silencio(14, nivel=1), ["Jarvis"], ganho=lambda: 1.0)
+r_, tr_, _r, _m = _rodar_chamada(_voz(10, nivel=45) + _silencio(14, nivel=1), ["Jarvis"], ganho=lambda: 1.0)
 confere("piso.sem_memoria_o_comeco_ainda_e_cauteloso", tr_ == [], str(len(tr_)))
 _ev_m: list = []
 _est2 = {"piso": 2.0}
@@ -4555,7 +4661,59 @@ ESTADO["respostas"][:] = []
 _av_g: list = []
 ag.PRESET_ATUAL["p"] = "nuvem"
 ag.executar_comando("abre o chrome", Ctx(), lambda x_: "Abrindo Google Chrome.", _av_g.append, "abre aquele chrome ai")
-confere("exemplos.agente_na_nuvem_guarda_o_par_que_deu_certo", any(x_["fala"] == "abre aquele chrome ai" for x_ in ex.ler_exemplos()) and any("guardei o exemplo" in a_ for a_ in _av_g), str(_av_g))
+_hud_ant_ex = hud_.jogo_aberto
+hud_.jogo_aberto = lambda: None
+ag.PRESET_ATUAL["p"] = "nuvem"
+_av_g.clear()
+ag.executar_comando("abre o chrome", Ctx(), lambda x_: "Abrindo Google Chrome.", _av_g.append, "abre aquele chrome ai")
+confere("exemplos.nuvem_nao_grava_as_cegas_so_pergunta", not any(x_["fala"] == "abre aquele chrome ai" for x_ in ex.ler_exemplos()) and any("vou perguntar" in a_ for a_ in _av_g), str(_av_g))
+_perg = ex.pergunta_pos()
+confere("exemplos.pergunta_sai_depois_da_resposta", "guarde que abre aquele chrome ai quer dizer abre o chrome" in _perg and ex.pergunta_pos() == "", _perg)
+r_sim = rodar("sim")
+confere("exemplos.sim_guarda_confirmado", r_sim == "Guardei." and any(x_["fala"] == "abre aquele chrome ai" and x_.get("confirmado") for x_ in ex.ler_exemplos()), str(r_sim))
+ag.executar_comando("abre o chrome", Ctx(), lambda x_: "Abrindo Google Chrome.", _av_g.append, "abre aquele chrome ai")
+confere("exemplos.confirmado_que_se_repete_so_reforca_sem_perguntar", ex.pergunta_pos() == "" and [x_["vezes"] for x_ in ex.ler_exemplos() if x_["fala"] == "abre aquele chrome ai"] == [2])
+confere("exemplos.confirmado_duas_vezes_roda_direto", ex.exemplo_exato("abre aquele chrome ai") == "abre o chrome")
+# "não" não guarda
+ag.executar_comando("abre o spotify", Ctx(), lambda x_: "Abrindo Spotify.", _av_g.append, "abre aquele spotify ai")
+ex.pergunta_pos()
+r_nao = rodar("não")
+confere("exemplos.nao_nao_guarda", r_nao == "Ok, não guardei." and not any(x_["fala"] == "abre aquele spotify ai" for x_ in ex.ler_exemplos()), str(r_nao))
+# outra fala qualquer cancela a pergunta (como nas outras perguntas de aprendizado)
+ag.executar_comando("abre o spotify", Ctx(), lambda x_: "Abrindo Spotify.", _av_g.append, "abre aquele spotify ai")
+ex.pergunta_pos()
+rodar("que horas são")
+confere("exemplos.outra_fala_cancela_a_pergunta", rodar("sim") != "Guardei." and not any(x_["fala"] == "abre aquele spotify ai" for x_ in ex.ler_exemplos()))
+# pergunta vencida (>45 s) não guarda
+ag.executar_comando("abre o spotify", Ctx(), lambda x_: "Abrindo Spotify.", _av_g.append, "abre aquele spotify ai")
+ex.pergunta_pos()
+ex._PENDENTE["ts"] = time.time() - 60
+confere("exemplos.pergunta_vencida_nao_guarda", rodar("sim") != "Guardei." and not any(x_["fala"] == "abre aquele spotify ai" for x_ in ex.ler_exemplos()))
+# NUNCA em jogo / modo jogo
+hud_.jogo_aberto = lambda: "Rainbow Six"
+_antes_j = len(ex.ler_exemplos())
+_av_g.clear()
+ag.executar_comando("abre o spotify", Ctx(), lambda x_: "Abrindo Spotify.", _av_g.append, "toca meu som la de jogo")
+confere("exemplos.em_jogo_nao_pergunta_nem_grava", ex.pergunta_pos() == "" and len(ex.ler_exemplos()) == _antes_j and not any("vou perguntar" in a_ for a_ in _av_g), str(_av_g))
+hud_.jogo_aberto = lambda: "Modo jogo"
+confere("exemplos.em_modo_jogo_tambem_nao", ex.propor_exemplo("toca meu som la de jogo", "abre o spotify") is False and ex.pergunta_pos() == "")
+hud_.jogo_aberto = lambda: None
+# exemplos ANTIGOS (sem a marca "confirmado") ficam inertes: não entram no prompt e não rodam direto, mesmo com vezes >= 2
+ex.ARQ_EXEMPLOS.write_text(json.dumps([{"fala": "desha o video de full screen", "cmd": "sai da tela cheia", "vezes": 5, "ts": 1},
+                                       {"fala": "toca o som", "cmd": "abre o spotify", "vezes": 2, "ts": 2, "confirmado": True}]), "utf-8")
+confere("exemplos.antigo_sem_confirmacao_nao_roda_direto", ex.exemplo_exato("desha o video de full screen") == "" and ex.exemplo_exato("toca o som") == "abre o spotify")
+confere("exemplos.antigo_sem_confirmacao_fora_do_prompt", "sai da tela cheia" not in ex.exemplos_prompt("desha o video de full screen") and "abre o spotify" in ex.exemplos_prompt("toca o som"))
+# o comando de um exemplo já guardado mudou: recomeça e só vale confirmado
+ex.registrar_exemplo("toca o som", "abre o chrome", confirmado=False)
+_x = [x_ for x_ in ex.ler_exemplos() if x_["fala"] == "toca o som"][0]
+confere("exemplos.comando_diferente_recomeca_sem_confirmacao", _x["cmd"] == "abre o chrome" and _x["vezes"] == 1 and _x["confirmado"] is False and ex.exemplo_exato("toca o som") == "")
+# pergunta pendente de exemplo não atrapalha as outras (fato/correção): cada uma limpa a anterior
+ex._PENDENTE.update(tipo=None, dados=None, ts=0.0)
+hud_.jogo_aberto = _hud_ant_ex
+ex.ARQ_EXEMPLOS.unlink(missing_ok=True)
+confere("exemplos.laco_principal_fala_a_pergunta_e_deixa_responder", "jarvis_extras.pergunta_pos()" in _insp.getsource(je.main) and "falar(_pergunta)" in _insp.getsource(je.main))
+ex.registrar_exemplo("abre aquele navegador do google", "abre o chrome")
+ex.registrar_exemplo("abre aquele navegador do google", "abre o chrome")
 _n_antes = len(ex.ler_exemplos())
 ag.PRESET_ATUAL["p"] = None
 ag.executar_comando("abre o spotify", Ctx(), lambda x_: "Abrindo Spotify.", _av_g.append, "toca meu som lá")
@@ -4792,7 +4950,7 @@ jz.ler_notificacoes = lambda db=None, horas=48: {"nao_lidas": 3, "itens": [
     {"quando": _t0z, "app": "whatsapp", "titulo": "Esposa", "corpo": "Sticker", "chamada": False, "perdida": False},
     {"quando": _t0z, "app": "whatsapp", "titulo": "Esposa", "corpo": "Foto", "chamada": False, "perdida": False}]}
 r_ = c.tratar(c.Fala("qual é a mensagem"), Ctx())
-confere("zap.le_do_blz_ate_a_ultima_com_figurinha_e_imagem", r_ == "Esposa mandou 4 mensagens. Primeiro: Blz. Depois: Tamos na sala assistindo. Depois: mandou uma figurinha. Depois: mandou uma imagem.", str(r_))
+confere("zap.le_do_blz_ate_a_ultima_com_figurinha_e_imagem", r_ == "Esposa mandou 4 mensagens. Primeiro: Beleza. Depois: Tamos na sala assistindo. Depois: mandou uma figurinha. Depois: mandou uma imagem.", str(r_))
 jz.ler_notificacoes = lambda db=None, horas=48: {"nao_lidas": 1, "itens": [{"quando": _t0z, "app": "whatsapp", "titulo": "Esposa", "corpo": "Sticker", "chamada": False, "perdida": False}]}
 confere("zap.so_uma_figurinha", c.tratar(c.Fala("qual é a mensagem"), Ctx()) == "Esposa mandou uma figurinha.")
 jz.ler_notificacoes = _ler_zap
@@ -4819,7 +4977,7 @@ _LINHAS_ZAP = [
     _L("Contato Um", 238, 326, 24), _L("13:16", 407, 330, 18), _L("Ligação de v...", 269, 364),
     _L("+55 1... (você)", 238, 440, 24), _L("09:13", 407, 444, 18), _L("http://192.16...", 270, 478),
     _L("Lucas Teste", 238, 554, 24), _L("13:01", 407, 558, 18), _L("preciso achar uma ...", 238, 592),
-    _L("Games - Amp...", 238, 668, 24), _L("12:54", 407, 672, 18), _L("~llusk'a: 2 fot...", 238, 706),
+    _L("Games - Grupo...", 238, 668, 24), _L("12:54", 407, 672, 18), _L("~fulano: 2 fot...", 238, 706),
     _L("Bairro News", 275, 783, 24), _L("12:45", 407, 787, 18), _L("~News: Deze...", 238, 820), _L("2", 432, 829, 18, 10),
     _L("Lucas Teste", 611, 95, 24),
     _L("A IA tentando fazer", 700, 395), _L("Olha que legal o teste", 615, 845), _L("simplesmente me dar toda", 615, 875), _L("13:01", 1150, 905, 16),
@@ -4837,7 +4995,7 @@ def _cor_zap(x_, y_):
 
 
 _ls = jz.analisar_lista(_LINHAS_ZAP, _cor_zap, 1.0)
-confere("zapjanela.lista_acha_as_conversas", [x_["nome"] for x_ in _ls["conversas"]] == ["Contato Um", "+55 1... (você)", "Lucas Teste", "Games - Amp", "Bairro News"], str([x_["nome"] for x_ in _ls["conversas"]]))
+confere("zapjanela.lista_acha_as_conversas", [x_["nome"] for x_ in _ls["conversas"]] == ["Contato Um", "+55 1... (você)", "Lucas Teste", "Games - Grupo", "Bairro News"], str([x_["nome"] for x_ in _ls["conversas"]]))
 confere("zapjanela.so_a_do_badge_verde_e_nao_lida", [x_["nome"] for x_ in _ls["conversas"] if x_["nao_lida"]] == ["Bairro News"] and _ls["nao_lidas"] == 1)
 confere("zapjanela.numero_do_badge_nao_entra_na_previa", [x_["previa"] for x_ in _ls["conversas"]][4] == "~News: Deze...", str([x_["previa"] for x_ in _ls["conversas"]]))
 confere("zapjanela.ligacao_detectada", _ls["conversas"][0]["ligacao"] and not _ls["conversas"][2]["ligacao"] and _ls["conversas"][0]["hora"] == "13:16")
@@ -4856,14 +5014,14 @@ CTX_Z = Ctx()
 r_ = c.tratar(c.Fala("quem mandou mensagem"), CTX_Z)
 confere("zapjanela.quem_mandou_diz_so_o_nome_da_nao_lida", r_.startswith("Mensagem nova de: Bairro News.") and "preciso achar" not in r_ and any("Vou olhar a janela" in x_ for x_ in CTX_Z.falado), str(r_))
 r_ = c.tratar(c.Fala("qual é a mensagem"), Ctx())
-confere("zapjanela.mensagem_le_a_conversa_aberta_depois_da_sua_ultima", r_.startswith("Lucas Teste mandou 3 mensagens. Primeiro: Cara incrível") and r_.endswith("Depois: Blz. Depois: Tamos na sala assistindo"), str(r_))
+confere("zapjanela.mensagem_le_a_conversa_aberta_depois_da_sua_ultima", r_.startswith("Lucas Teste mandou 3 mensagens. Primeiro: Cara incrível") and r_.endswith("Depois: Beleza. Depois: Tamos na sala assistindo"), str(r_))
 jz.ler_janela = lambda avisar=None: (_ls, {"com": "Esposa", "mensagens": [{"lado": "eu", "texto": "Ok"}]}, "")
 r_ = c.tratar(c.Fala("qual é a mensagem"), Ctx())
 confere("zapjanela.sem_novas_na_aberta_le_as_previas_das_nao_lidas", r_.startswith("Bairro News: ~News: Deze...") and "abra a conversa" in r_, str(r_))
 r_ = c.tratar(c.Fala("leia a conversa"), Ctx())
 confere("zapjanela.leia_a_conversa_com_ultima_sua", "a última mensagem é sua" in r_, str(r_))
 jz.ler_janela = lambda avisar=None: (_ls, _cv_blz and {"com": "Esposa", "mensagens": _cv_blz["mensagens"][:3]}, "")
-confere("zapjanela.do_blz_ate_o_ultimo", c.tratar(c.Fala("leia a conversa"), Ctx()) == "Esposa mandou 2 mensagens. Primeiro: Blz. Depois: Tamos na sala assistindo", str(c.tratar(c.Fala("leia a conversa"), Ctx())))
+confere("zapjanela.do_blz_ate_o_ultimo", c.tratar(c.Fala("leia a conversa"), Ctx()) == "Esposa mandou 2 mensagens. Primeiro: Beleza. Depois: Tamos na sala assistindo", str(c.tratar(c.Fala("leia a conversa"), Ctx())))
 jz.ler_janela = lambda avisar=None: ((avisar() if avisar else None), (_ls, _cv, ""))[1]
 r_ = c.tratar(c.Fala("alguém me ligou"), Ctx())
 confere("zapjanela.ligacao_da_lista", r_ == "Chamada de Contato Um." or r_ == "Chamada perdida de Contato Um.", str(r_))
@@ -5681,16 +5839,22 @@ ag._http_json = _http_antes_gpu
 
 
 class _ProcFalso:
-    def __init__(self, nome, cmd):
+    def __init__(self, nome, cmd, exe=""):
         self.info = {"name": nome, "cmdline": cmd}
+        self._exe = exe
+
+    def exe(self):
+        return self._exe
 
 
 _procs = [_ProcFalso("ollama.exe", ["C:\\Ollama\\ollama.exe", "serve"]), _ProcFalso("ollama.exe", ["C:\\Ollama\\ollama.exe", "run", "qwen3"]),
-          _ProcFalso("llama-server.exe", ["llama-server.exe", "--model", "x"]), _ProcFalso("ollama app.exe", ["ollama app.exe"]),
-          _ProcFalso("chrome.exe", ["chrome.exe"]), _ProcFalso("python.exe", None)]
+          _ProcFalso("llama-server.exe", ["llama-server.exe", "--model", "x"], exe="C:\\Users\\x\\AppData\\Local\\Programs\\Ollama\\lib\\ollama\\llama-server.exe"),
+          _ProcFalso("ollama app.exe", ["ollama app.exe"]),
+          _ProcFalso("chrome.exe", ["chrome.exe"]), _ProcFalso("python.exe", None),
+          _ProcFalso("llama-server.exe", ["llama-server.exe", "-m", "y"], exe="C:\\LMStudio\\llama-server.exe")]   # de outro programa: nunca é alvo
 _alvos, _tinha_app = je._alvos_ollama(_procs)
 confere("gpu.so_fecha_o_servidor_do_ollama", [p.info["name"] for p in _alvos] == ["ollama.exe", "llama-server.exe", "ollama app.exe"]
-        and _alvos[0] is _procs[0] and _tinha_app is True, str([p.info for p in _alvos]))
+        and _alvos[0] is _procs[0] and _tinha_app is True and _procs[6] not in _alvos, str([p.info for p in _alvos]))
 confere("gpu.ollama_run_do_terminal_fica", _procs[1] not in _alvos)
 _atual_ant = je.ollama_sendo_atualizado
 je.ollama_sendo_atualizado = lambda: True
@@ -5794,7 +5958,7 @@ confere("leitura.colchete_com_hora_sem_data_fica", c.limpar_conversa("[10:00] Li
 confere("leitura.nome_vazio_nao_vira_mensagem", c.limpar_conversa("[11:05, 04/11/2026] : vazio") == "[11:05, 04/11/2026] : vazio")
 # corte da fala: não espera sintetizar o pedaço seguinte (o pool é desligado sem esperar)
 confere("fala.pedacos_nao_espera_o_pool", "shutdown(wait=False, cancel_futures=True)" in _insp.getsource(je.falar_em_pedacos))
-confere("modojogo.vem_logo_depois_dos_primeiros", c.HANDLERS[len(ex.HANDLERS_PRIMEIROS)] is c._modo_jogo and c.HANDLERS[0] is ex._aprendizado)
+confere("modojogo.vem_logo_depois_dos_primeiros", c.HANDLERS[len(ex.HANDLERS_PRIMEIROS)] is c._calar and c.HANDLERS[len(ex.HANDLERS_PRIMEIROS) + 1] is c._modo_jogo and c.HANDLERS[0] is ex._aprendizado)   # (_calar, de 23/11, passa na frente)
 # item "Modo jogo" do menu do ícone: alterna como a voz (Bandeja sem ícone real: ativo=False, nenhuma janela)
 _aplicou_mj.clear(); c.GANCHO_MODO_JOGO["aplicar"] = lambda: _aplicou_mj.append(1)
 hud_.definir_modo_jogo(False)
@@ -5870,7 +6034,7 @@ _zap = ("[11:05, 04/11/2026] Lucas Teste: Esse é o nível de respeito. [11:06, 
         "[11:08, 04/11/2026] Ana Lima: concordo, 100% [11:09:30, 4/11/26] Lucas Teste: a reuniao foi adiada")
 _lim = c.limpar_conversa(_zap)
 confere("leitura.zap_sem_hora_nem_data", not re.search(r"\d{1,2}:\d{2}|\d{2}/\d{2}/\d{4}|\[|\]", _lim), _lim) if (re := __import__("re")) else None
-confere("leitura.zap_nome_so_quando_muda", _lim == "Lucas Teste: Esse é o nível de respeito. cara... sem internet hoje Ana Lima: concordo, 100% Lucas Teste: a reuniao foi adiada", _lim)
+confere("leitura.zap_nome_so_quando_muda", _lim == "Lucas Teste: Esse é o nível de respeito. cara... sem internet hoje. Ana Lima: concordo, 100%. Lucas Teste: a reuniao foi adiada", _lim)
 confere("leitura.texto_comum_passa_igual", c.limpar_conversa("Reunião às 11:05 de 04/11/2026: levar o notebook.") == "Reunião às 11:05 de 04/11/2026: levar o notebook.")
 confere("leitura.zap_vazio_nao_quebra", c.limpar_conversa("") == "" and c.limpar_conversa("[11:05, 04/11/2026] Ana:") in ("", "[11:05, 04/11/2026] Ana:"))
 _longo = " ".join(f"Frase número {i} do texto que o Gian selecionou para ouvir." for i in range(1, 80))   # ~4.300 caracteres
@@ -5913,7 +6077,7 @@ except RuntimeError:
     _levantou_f = True
 confere("fala.pedacos_falha_no_1o_levanta_para_a_reserva", _levantou_f)
 confere("fala.pedacos_vazio", je.falar_em_pedacos("   ", _gera, _toca, __import__("threading").Event()) == 0)
-confere("fala.kokoro_usa_pedacos_so_em_texto_longo", "len(texto) > LIMITE_PEDACO_FALA" in _insp.getsource(je.main) and "falar_em_pedacos(texto, voz_kokoro.gerar, tocar_amostras, PARAR_FALA, mostrar)" in _insp.getsource(je.main))
+confere("fala.kokoro_usa_pedacos_so_em_texto_longo", "len(texto) > LIMITE_PEDACO_FALA" in _insp.getsource(je.main) and "falar_em_pedacos(texto, voz_kokoro.gerar, lambda a, s: tocar_amostras(a, s, limpar=False), PARAR_FALA, mostrar)" in _insp.getsource(je.main))
 
 # --- 10/11: "Quem MANDA mensagem no WhatsApp?" (presente) não casava com nenhuma regra e o Jarvis nem tentava ler
 for _fr in ["Quem manda mensagem no Whatsapp?", "Alguém manda mensagem no Whatsapp?", "Quem manda mensagem", "Quem está mandando mensagem",
@@ -6374,6 +6538,197 @@ if je._FALHA["arq"] is not None:
     try: je._FALHA["arq"].close()
     except Exception: pass
 
+# ===================== 14/11: o PC travou ~70 s com o Rainbow Six aberto (conversa simples carregou o modelo de 9 GB) e a ativação por fala do jogo
+# --- (3) o Whisper só volta ao modelo grande depois de 120 s SEM jogo
+import threading as _th_e
+_est_e = {"jogo": None}
+_cria_e: list = []
+
+
+def _fab_e(nome, dev, comp):
+    _cria_e.append((nome, dev))
+    return _ModeloComUnload(nome, dev, comp)
+
+
+te = st_.Transcritor(prompt="P", fabrica=_fab_e, cuda_ok=lambda: True, jogo_aberto=lambda: _est_e["jogo"], info=lambda m_: None, jogo_gpu=True, espera_volta=120.0)
+confere("sttespera.parametro_e_padrao", te.espera_volta == 120.0 and st_.Transcritor(prompt="P", fabrica=_fab_e, cuda_ok=lambda: True).espera_volta == st_.ESPERA_VOLTA_S)
+te.carregar()
+_est_e["jogo"] = "Rainbow Six"
+te.acompanhar_jogo()
+confere("sttespera.jogo_abre_vai_para_o_pequeno", te._leve_na_gpu and te.nome_cpu in te.descricao)
+_est_e["jogo"] = None
+te._ultima_troca -= 600                                   # a troca anterior foi há muito tempo
+te.acompanhar_jogo()
+confere("sttespera.jogo_fechou_agora_nao_volta", te._leve_na_gpu and te._sem_jogo_desde is not None, te.descricao)
+te._sem_jogo_desde -= 60
+te.acompanhar_jogo()
+confere("sttespera.60s_sem_jogo_ainda_nao_volta", te._leve_na_gpu)
+_est_e["jogo"] = "Rainbow Six"                              # o jogo reabriu (launcher): a contagem recomeça
+te.acompanhar_jogo()
+confere("sttespera.jogo_reabriu_zera_a_contagem", te._leve_na_gpu and te._sem_jogo_desde is None)
+_n_cria = len(_cria_e)
+_est_e["jogo"] = None
+te.acompanhar_jogo()
+te._sem_jogo_desde -= 100
+te.acompanhar_jogo()
+confere("sttespera.recomeca_do_zero_100s_nao_basta", te._leve_na_gpu and len(_cria_e) == _n_cria, str(_cria_e[_n_cria:]))
+te._sem_jogo_desde -= 30
+te.acompanhar_jogo()
+confere("sttespera.130s_sem_jogo_volta_ao_grande", not te._leve_na_gpu and te.nome_gpu in te.descricao, te.descricao)
+# "modo normal" dito pelo Gian ignora a espera
+_est_e["jogo"] = "Modo jogo"
+te.acompanhar_jogo(forcar=True)
+confere("sttespera.modo_jogo_manual_troca_na_hora", te._leve_na_gpu)
+_est_e["jogo"] = None
+te.acompanhar_jogo(forcar=True)
+confere("sttespera.modo_normal_volta_na_hora_sem_esperar", not te._leve_na_gpu and te.nome_gpu in te.descricao, te.descricao)
+# o caminho antigo (jogo_gpu desligado: Whisper foi para a CPU) também espera
+tc = st_.Transcritor(prompt="P", fabrica=_fab_e, cuda_ok=lambda: True, jogo_aberto=lambda: _est_e["jogo"], info=lambda m_: None, jogo_gpu=False, espera_volta=120.0)
+_est_e["jogo"] = None
+tc.carregar()
+_est_e["jogo"] = "Rainbow Six"
+tc.acompanhar_jogo()
+confere("sttespera.cpu_vai_para_a_cpu", tc.device == "cpu" and tc.quer_gpu)
+_est_e["jogo"] = None
+tc._ultima_troca -= 600
+tc.acompanhar_jogo()
+confere("sttespera.cpu_jogo_fechou_agora_nao_volta", tc.device == "cpu" and tc.quer_gpu)
+tc._sem_jogo_desde -= 125
+tc.acompanhar_jogo()
+confere("sttespera.cpu_130s_sem_jogo_volta_a_gpu", tc.device == "cuda" and not tc.quer_gpu, tc.descricao)
+
+# --- (3b) o modelo grande do agente também espera 120 s antes de voltar à placa
+ag.ESPERA_VOLTA_AGENTE = 120.0   # (o módulo foi recarregado mais acima: as constantes voltaram ao padrão)
+CH_G: list = []
+_http_antes_g = ag._http_json
+ag._http_json = lambda metodo, caminho, corpo=None, prazo=0: CH_G.append((metodo, caminho, (corpo or {}).get("keep_alive"))) or ({"models": []} if caminho == "/api/ps" else {})
+_jg_a = {"v": True}
+_espera_ant = ag.ESPERA_VOLTA_AGENTE
+ag.ESPERA_VOLTA_AGENTE = 120.0
+a_g2, _ = _agente([_simples("a")], jogo_aberto=lambda: _jg_a["v"])
+a_g2.servido = "qwen3.5-9b-jarvis"
+confere("agespera.jogo_libera", a_g2._ciclo_quente() == "liberado" and a_g2._descarregado_por_jogo and a_g2._jogo_visto_em > 0)
+_jg_a["v"] = False
+CH_G.clear()
+confere("agespera.jogo_fechou_agora_nao_recarrega", a_g2._ciclo_quente() == "jogo-recente" and a_g2._descarregado_por_jogo and not any(c_[0] == "POST" for c_ in CH_G), str(CH_G))
+a_g2._jogo_visto_em -= 60
+confere("agespera.60s_ainda_nao", a_g2._ciclo_quente() == "jogo-recente")
+_jg_a["v"] = True
+a_g2._ciclo_quente()
+_jg_a["v"] = False
+confere("agespera.jogo_reabriu_zera_a_espera", a_g2._ciclo_quente() == "jogo-recente")
+a_g2._jogo_visto_em -= 130
+CH_G.clear()
+confere("agespera.130s_depois_recarrega", a_g2._ciclo_quente() == "quente" and not a_g2._descarregado_por_jogo and ("POST", "/api/generate", "30m") in CH_G, str(CH_G))
+_jg_a["v"] = True
+a_g2._ciclo_quente()
+_jg_a["v"] = False
+confere("agespera.modo_normal_forcado_recarrega_na_hora", a_g2._ciclo_quente(True) == "quente" and not a_g2._descarregado_por_jogo)
+confere("agespera.modo_jogo_chama_com_forcar", 'args=(True,), name="modo-jogo-agente"' in _insp.getsource(je.main))
+ag.ESPERA_VOLTA_AGENTE = _espera_ant
+ag._http_json = _http_antes_g
+
+# --- (2) com jogo aberto TODA ativação passa pela conferência do Whisper, mesmo com nota alta
+_conf_g: list = []
+je.PAUSADO.clear()
+_pausado_ant_g = je.pausado_agora
+je.pausado_agora = lambda: False   # um teste anterior pode ter deixado a escuta "pausada"/calibrando: o detector então não lê nada
+_jogo_ant_g = je._jogo_agora
+je._jogo_agora = lambda: True
+_lim_ant_g = je.LIMIAR
+je.LIMIAR = 0.22
+_m, _msgs = _rodar_detector([0.0] * 6 + [0.43, 0.0, 0.0, 0.0, 0.9, 0.0], lambda a_: _conf_g.append(len(a_)) or (len(_conf_g) >= 2))   # 1ª: nota 0,43 (acima da NOTA_SEGURA 0,40) = fala do jogo, o Whisper nega; 2ª: chamada verdadeira
+confere("ativacaojogo.nota_alta_em_jogo_e_conferida_e_descartada", len(_conf_g) == 2 and any("descartada" in m_ for m_ in _msgs) and any("detectado" in m_ for m_ in _msgs), f"{_conf_g} {_msgs}")
+je._jogo_agora = lambda: False
+_conf_g.clear()
+_m, _msgs = _rodar_detector([0.0] * 6 + [0.43, 0.0, 0.0, 0.0], lambda a_: _conf_g.append(len(a_)) or False)
+confere("ativacaojogo.sem_jogo_nota_alta_vale_sem_conferir_como_antes", _conf_g == [] and any("detectado" in m_ for m_ in _msgs), f"{_conf_g} {_msgs}")
+_conf_g.clear()
+_m, _msgs = _rodar_detector([0.0] * 6 + [0.30, 0.0, 0.0, 0.0, 0.30, 0.0], lambda a_: _conf_g.append(len(a_)) or (len(_conf_g) >= 2))
+confere("ativacaojogo.sem_jogo_nota_baixa_continua_conferida", len(_conf_g) == 2, str(_conf_g))
+je._jogo_agora = _jogo_ant_g
+je.LIMIAR = _lim_ant_g
+je.pausado_agora = _pausado_ant_g
+_src_det = _insp.getsource(je.esperar_hey_jarvis)
+confere("ativacaojogo.condicao_no_codigo", "nota < NOTA_SEGURA or _jogo_agora()" in _src_det)
+
+# --- (1) em jogo NENHUM pedido vai ao modelo de 9 GB
+_src_m = _insp.getsource(je.main)
+confere("conversajogo.modelo_do_momento_existe_e_usa_o_leve", "def modelo_do_momento" in _src_m and "jarvis_agente.MODELO_LEVE if _jogo_agora() else modelo_ia" in _src_m)
+confere("conversajogo.nenhuma_chamada_usa_o_modelo_grande_direto", "gerar_com_prazo(motor, mensagens, modelo_ia," not in _src_m and "gerar_com_prazo(motor, msgs, modelo_ia," not in _src_m)
+confere("conversajogo.conversa_simples_nao_chama_modelo_em_jogo", _src_m.index("resposta is None and _jogo_agora()") < _src_m.index("garantir_ollama_agora()") and "MSG_SEM_RESPOSTA_EM_JOGO" in _src_m)
+confere("conversajogo.mensagem_curta", "jogo aberto" in je.MSG_SEM_RESPOSTA_EM_JOGO and len(je.MSG_SEM_RESPOSTA_EM_JOGO) < 120)
+confere("conversajogo.llm_dos_comandos_usa_o_modelo_do_momento", "modelo_do_momento()" in _src_m.split("def llm(")[1].split("def notificar")[0])
+confere("conversajogo.pedido_do_celular_usa_o_modelo_do_momento", "modelo_do_momento()" in _src_m.split("def responder_remoto")[1].split("jarvis_remoto.PROCESSADOR")[0])
+
+# ===================== 17/11: o texto que o Gian seleciona/copia e pede para LER/RESUMIR não vai para o log
+c.PRIVADO["ate"] = 0.0
+ESTADO["area"] = "Texto confidencial do relatório: a margem do cliente é de 18 por cento."
+_ant_p = c.marca_privada()
+_r_leia = rodar("lê o que eu copiei")
+confere("privadotexto.ler_o_copiado_marca_privado", "margem do cliente" in (_r_leia or "") and c.ficou_privado(_ant_p) and c.LEITURA["privado"] is True, str(_r_leia))
+c.PRIVADO["ate"] = 0.0
+_ant_p = c.marca_privada()
+_xr = Ctx()
+rodar("resume o que eu copiei", _xr)
+confere("privadotexto.resumir_o_copiado_marca_privado", c.ficou_privado(_ant_p))
+c.PRIVADO["ate"] = 0.0
+_ant_p = c.marca_privada()
+rodar("explica o que eu copiei")
+confere("privadotexto.explicar_o_copiado_marca_privado", c.ficou_privado(_ant_p))
+_ant_p = c.marca_privada()
+rodar("traduz o que eu copiei para o inglês")
+confere("privadotexto.traduzir_nao_fala_o_conteudo_entao_nao_marca", not c.ficou_privado(_ant_p))
+# continuar lendo um texto longo copiado também é privado
+ESTADO["area"] = " ".join(f"Frase numero {i} do texto confidencial." for i in range(500))
+c.PRIVADO["ate"] = 0.0
+rodar("lê o que eu copiei")
+c.PRIVADO["ate"] = 0.0
+_ant_p = c.marca_privada()
+rodar("continua lendo o texto")
+confere("privadotexto.continuar_lendo_do_copiado_marca_de_novo", c.ficou_privado(_ant_p))
+# pelo agente: fala direto, não devolve o texto ao modelo, não loga
+_lg_t: list = []
+_xt = Ctx()
+ESTADO["area"] = "Segredo do relatório do cliente número 4471."
+_rt = ag.executar_comando("lê o que eu copiei", _xt, lambda cmd_: c.tratar(c.Fala(cmd_), _xt), _lg_t.append, "lê o que eu copiei")
+confere("privadotexto.agente_nao_vaza_o_texto_copiado", "Segredo" not in _rt and not any("Segredo" in l_ for l_ in _lg_t) and any("Segredo" in f_ for f_ in _xt.falado), f"{_rt} {_lg_t} {_xt.falado}")
+# texto comum SEM selecionar/copiar (ex.: ler arquivo, hora) continua aparecendo no log
+_ant_p = c.marca_privada()
+rodar("que horas são")
+confere("privadotexto.comando_comum_continua_no_log", not c.ficou_privado(_ant_p))
+c.PRIVADO["ate"] = 0.0
+ESTADO["area"] = None
+
+# ===================== 17/11 (pontos do Tester): exemplos de WhatsApp/mensagem nunca; seguimento depois da pergunta é limitado; _selecao usa a área privada
+for _fa, _cm in [("manda zap pro joao oi", "abre o whatsapp"), ("le a mensagem do cliente", "abre o chrome"), ("abre aquele zapzap", "abre o whatsapp"),
+                 ("abre aquele chrome ai", "quem mandou mensagem no whatsapp")]:
+    confere(f"exemplos2.mensagem_nao_vira_exemplo[{_fa}]", ex.exemplo_valido(_fa, _cm) is False and ex.registrar_exemplo(_fa, _cm) is False, _fa)
+confere("exemplos2.frase_comum_continua_valida", ex.exemplo_valido("abre aquele chrome ai", "abre o chrome") is True)
+_hud_ant_p2 = hud_.jogo_aberto
+hud_.jogo_aberto = lambda: None
+ex._PENDENTE.update(tipo=None, dados=None, ts=0.0); ex.PERGUNTA_POS["texto"] = ""
+confere("exemplos2.mensagem_nao_gera_pergunta", ex.propor_exemplo("abre aquele zapzap", "abre o whatsapp") is False and ex.pergunta_pos() == "")
+hud_.jogo_aberto = _hud_ant_p2
+_src_m2 = _insp.getsource(je.main)
+confere("exemplos2.seguimento_apos_pergunta_e_limitado", "seguir = CONVERSA_SEGUIDA and seguidas <= MAX_SEGUIDAS" in _src_m2 and "seguir = True\n            else:" not in _src_m2)
+_src_sel = _insp.getsource(ex._selecao)
+confere("privadotexto.selecao_le_e_resume_passam_pela_area_privada", "c._area(Fala(" in _src_sel)
+ESTADO["area"] = "antes"
+c.PRIVADO["ate"] = 0.0
+_ant_sel = c.marca_privada()
+_ex_sel = Ctx()
+ex_sel_antes = c.ler_area
+c.ler_area = lambda: "Conteudo selecionado confidencial do relatorio."
+try:
+    _rs = ex._selecao(c.Fala("le o texto selecionado"), _ex_sel)
+except Exception as exc_:
+    _rs = f"ERRO {type(exc_).__name__}: {exc_}"
+c.ler_area = ex_sel_antes
+confere("privadotexto.selecao_ler_marca_privado_ou_nao_selecionou_nada", c.ficou_privado(_ant_sel) or "Não vi nenhum texto selecionado" in str(_rs) or "Não mexo" in str(_rs) or "não copiei" in str(_rs), str(_rs)[:120])
+c.PRIVADO["ate"] = 0.0
+ESTADO["area"] = None
+
 # --- indicador: timer/lembrete falam de outra thread e o ícone não pode ficar em "falando" (22:19 de 03/11, 14 min parado)
 _src_main = _insp.getsource(je.main)
 _i_falar = _src_main.index("def falar(texto: str)")
@@ -6411,6 +6766,2347 @@ confere("timer.continua_depois_de_reabrir", len(c._LEMBRETES) == 3 and any("Lemb
 confere("timer.pergunta_depois_de_reabrir", (rodar("quanto tempo para o timer") or "").startswith("Você tem 2."))
 confere("timer.agente_e_conversa_recebem_o_prompt", "lembretes_prompt()" in _insp.getsource(ag) and "lembretes_prompt()" in _insp.getsource(je))
 c._LEMBRETES.clear(); c._salvar_lembretes(); c.log = _log_ant_t
+
+# ===================== 18/11: aprendizado local (traces + semente + aprendidos) e espelho da persona do OpenJarvis
+import sqlite3 as _sq_ap
+import jarvis_aprender as ja_
+import jarvis_traces as jt_
+import jarvis_agente as ag_ap
+import jarvis_extras as ex_ap
+import jarvis_escuta as je_ap
+
+# isolamento: nada disto toca ~/.openjarvis de verdade
+confere("aprender.isolado_na_pasta_temporaria", str(jt_.ARQ).startswith(str(tmp)) and str(ja_.ARQ).startswith(str(tmp)) and str(ja_.PASTA).startswith(str(tmp)),
+        f"{jt_.ARQ} {ja_.ARQ}")
+
+
+_SEQ_RODADA = {"n": 0}
+
+
+def _rodada(fala, cmd=None, status="OK: feito.", ok=1, **kw):
+    _SEQ_RODADA["n"] += 1   # started_at = agora - segundos: segundos DIMINUI a cada rodada, então a mais nova é sempre a primeira (o relógio do Windows tem ~15 ms de resolução e empatava)
+    jt_.iniciar_rodada()
+    if cmd:
+        jt_.nota_comando(cmd, status)
+    return jt_.fechar_rodada(fala, kw.pop("resposta", "Pronto."), acoes_ok=ok, modelo="qwen3.5-9b-jarvis", segundos=1000.0 - _SEQ_RODADA["n"] * 0.01, **kw)
+
+
+def _tudo_do_banco():
+    con = _sq_ap.connect(str(jt_.ARQ))
+    try:
+        return " ".join(str(v) for tabela in ("traces", "trace_steps") for linha in con.execute(f"SELECT * FROM {tabela}") for v in linha)
+    finally:
+        con.close()
+
+
+# --- privacidade da ponte
+confere("traces.fala_comum_pode", jt_.pode_registrar("abre o chrome") is True)
+confere("traces.privado_nao", jt_.pode_registrar("abre o chrome", privado=True) is False)
+confere("traces.jogo_nao", jt_.pode_registrar("abre o chrome", jogo=True) is False)
+for _f in ["qual é a minha senha do banco", "meu cpf é 123", "chave pix da empresa", "le a mensagem do cliente", "manda zap pro joao", "abre o whatsapp",
+           "", "   ", "x " * 200]:
+    confere(f"traces.nunca_grava[{_f[:25]}]", jt_.pode_registrar(_f) is False, _f[:30])
+
+# --- gravação
+_n0 = jt_.contar()
+_t1 = _rodada("abre o kromi", "abre o chrome", "OK: Abrindo Google Chrome com um texto longo do resultado.")
+_l = jt_.ler()
+confere("traces.grava_rodada_com_sucesso", _t1 and jt_.contar() == _n0 + 1 and _l[0]["outcome"] == "success" and _l[0]["comandos"] == [{"cmd": "abre o chrome", "status": "OK"}], str(_l[:1]))
+confere("traces.nao_grava_o_texto_do_resultado", "texto longo do resultado" not in _tudo_do_banco() and "Abrindo Google Chrome" not in _tudo_do_banco())
+_t2 = _rodada("fecha o discord", "fecha o discord", "NAO_EXECUTADO: Ok, não fiz isso.", ok=0, resposta="Não fiz.")
+confere("traces.comando_nao_executado_vira_falha", jt_.ler()[0]["outcome"] == "failure" and jt_.ler()[0]["comandos"][0]["status"] == "NAO_EXECUTADO")
+_t3 = _rodada("me conta uma piada", None, ok=0, resposta="Era uma vez...")
+confere("traces.so_conversa_fica_sem_veredito", jt_.ler()[0]["outcome"] is None and jt_.ler()[0]["comandos"] == [])
+_c = jt_.contar()
+confere("traces.privado_nao_grava", _rodada("abre o chrome", "abre o chrome", privado=True) is None and jt_.contar() == _c)
+confere("traces.jogo_nao_grava", _rodada("abre o chrome", "abre o chrome", jogo=True) is None and jt_.contar() == _c)
+confere("traces.whatsapp_nao_grava", _rodada("quem mandou mensagem no whatsapp", "abre o whatsapp") is None and jt_.contar() == _c)
+confere("traces.status_de_recusa_e_erro", (jt_.nota_comando("desliga", "RECUSADO: x"), jt_.nota_comando("a", "ERRO: y"), [x["status"] for x in jt_._RODADA["comandos"]])[2] == ["RECUSADO", "ERRO"])
+jt_.iniciar_rodada()
+confere("traces.iniciar_rodada_zera", jt_._RODADA["comandos"] == [])
+_loja_ant = jt_._loja
+jt_._loja = lambda: None
+confere("traces.sem_openjarvis_nao_quebra", _rodada("abre o chrome", "abre o chrome") is None)
+jt_._loja = _loja_ant
+
+# --- sinal do Gian logo depois da resposta
+_t = _rodada("abre o spotify", "abre o spotify")
+confere("traces.sinal_frase_longa_e_pedido_novo", jt_.sinal_do_usuario("não sei se quero o spotify ou o youtube agora mesmo") == "")
+confere("traces.sinal_pedido_comum_nao_corrige", jt_.sinal_do_usuario("volta o vídeo") == "" and jt_.sinal_do_usuario("outro vídeo") == "")
+confere("traces.sinal_correcao", jt_.sinal_do_usuario("não, errado") == "correcao" and jt_.ler()[0]["outcome"] == "failure" and jt_.ler()[0]["feedback"] == 0.0)
+confere("traces.um_sinal_por_rodada", jt_.sinal_do_usuario("não") == "")
+_t = _rodada("abre o chrome", "abre o chrome")
+confere("traces.sinal_elogio", jt_.sinal_do_usuario("valeu") == "elogio" and jt_.ler()[0]["feedback"] == 1.0 and jt_.ler()[0]["outcome"] == "success")
+_t = _rodada("abre o chrome", "abre o chrome")
+confere("traces.sinal_fora_da_janela_nao_vale", jt_.sinal_do_usuario("não", agora=time.time() + 120) == "")
+# achados do Tester (18/11): a resposta do agente não é gravada; "não" que responde a uma pergunta do agente, ou que abre um pedido novo, não é correção
+_t = _rodada("abre o chrome", "abre o chrome", resposta="Seu CPF é 123.456.789-09 e a senha do banco é hunter2")
+confere("traces.resposta_do_agente_nao_e_gravada", "hunter2" not in _tudo_do_banco() and "123.456" not in _tudo_do_banco() and jt_.ler()[0]["comandos"], _tudo_do_banco()[-200:])
+_t = _rodada("abre o chrome", "abre o chrome", resposta="Abri. Quer que eu feche as outras abas?")
+confere("traces.nao_que_responde_pergunta_do_agente_nao_corrige", jt_.sinal_do_usuario("não") == "" and jt_.ler()[0]["outcome"] == "success" and jt_.ler()[0]["feedback"] is None)
+_t = _rodada("abre o chrome", "abre o chrome")
+confere("traces.nao_com_pedido_novo_nao_e_correcao", jt_.sinal_do_usuario("não, abre o youtube") == "" and jt_.sinal_do_usuario("não precisa") == "" and jt_.ler()[0]["outcome"] == "success")
+_t = _rodada("me conta uma piada", None, ok=0, resposta="Era uma vez.")
+confere("traces.rodada_so_de_conversa_nao_recebe_correcao", jt_.sinal_do_usuario("não") == "")
+_t = _rodada("abre o chrome", "abre o chrome")
+confere("traces.correcoes_curtas_valem", [jt_.sinal_do_usuario(x_) for x_ in ["não é isso"]] == ["correcao"])
+_t = _rodada("abre o chrome", "abre o chrome")
+confere("traces.errado_sozinho_vale", jt_.sinal_do_usuario("errado") == "correcao")
+
+# --- retenção e limpeza
+_con = _sq_ap.connect(str(jt_.ARQ))
+_con.execute("UPDATE traces SET started_at = ? WHERE trace_id = ?", (time.time() - 40 * 86400, _t1))
+_con.commit(); _con.close()
+_antes = jt_.contar()
+confere("traces.purga_apaga_so_os_velhos", jt_.purgar(30) == 1 and jt_.contar() == _antes - 1 and all(x["id"] != _t1 for x in jt_.ler()))
+
+# --- semente: sem duplicar, só comandos válidos
+_novo_arq = tmp / "aprendido-semente.json"
+_arq_ant = ja_.ARQ
+ja_.ARQ = _novo_arq
+_bad = [(f_, c_) for f_, c_ in ja_.SEMENTE if not ex_ap.exemplo_valido(f_, c_)]
+confere("semente.todos_os_pares_sao_validos", not _bad, str(_bad))
+_chaves = [ja_.norm(f_) for f_, _ in ja_.SEMENTE]
+confere("semente.sem_frase_repetida", len(_chaves) == len(set(_chaves)))
+_r = ja_.semear(ex_ap.validar_para_aprendizado, lambda: {"abre o navegador", "sobe o volume"})
+_d = ja_.ler()
+confere("semente.aplica_e_pula_o_que_ja_existe", _r["novos"] == len(ja_.SEMENTE) - 2 and _r["pulados"] == 2 and not any(x["fala"] in ("abre o navegador", "sobe o volume") for x in _d["itens"]), str(_r))
+confere("semente.so_uma_vez", ja_.semear(ex_ap.validar_para_aprendizado)["ja_feita"] is True and len(ja_.ler()["itens"]) == len(_d["itens"]))
+ja_.semear(forcar=True)
+confere("semente.refazer_nao_duplica", len(ja_.ler()["itens"]) == len({ja_.norm(x["fala"]) for x in ja_.ler()["itens"]}) and len(ja_.ler()["itens"]) >= len(_d["itens"]))
+confere("semente.exemplo_parecido_aparece_no_prompt", "próximo vídeo" in ex_ap.exemplos_prompt("pula pro próximo vídeo"), ex_ap.exemplos_prompt("pula pro próximo vídeo"))
+confere("semente.frase_sem_parecido_nao_gera_exemplo", ja_.exemplos_para("explica a teoria da relatividade geral") == [])
+confere("semente.agente_recebe_bloco_curto", ja_.bloco_agente("passa esse vídeo").startswith("Pedidos parecidos") and ja_.bloco_agente("explica a teoria da relatividade geral") == "")
+ja_.ARQ = _arq_ant
+
+# --- aprender com o uso (traces -> exemplos)
+jt_.apagar_tudo()
+_val, _exs = ex_ap.validar_para_aprendizado, ex_ap.existentes_para_aprendizado
+for _ in range(3):
+    _rodada("passa pro proximo clipe", "próximo vídeo")
+for _ in range(2):
+    _rodada("avanca esse clipe", "próximo vídeo")
+for _ in range(3):
+    _rodada("toca aquele som", "toca Legião Urbana")
+for _ in range(2):
+    _rodada("toca aquele som", "continua a música")
+for _ in range(3):
+    _rodada("tela cheia", "tela cheia")
+for _ in range(3):
+    _rodada("desliga tudo agora", "desliga o computador")
+for _ in range(3):
+    _rodada("abre aquele treco", "abre o chrome")
+r_m = ja_.minerar(_val, lambda: {"abre aquele treco"})
+_auto = [(x["fala"], x["cmd"]) for x in ja_.ler()["itens"] if x["origem"] == "auto"]
+confere("aprender.promove_apos_3_acertos", ("passa pro proximo clipe", "próximo vídeo") in _auto and r_m["novos"] == [("passa pro proximo clipe", "próximo vídeo")], str(r_m))
+confere("aprender.dois_acertos_nao_bastam", not any(f_ == "avanca esse clipe" for f_, _ in _auto))
+confere("aprender.precisa_dominar_a_frase", not any(f_ == "toca aquele som" for f_, _ in _auto))
+confere("aprender.frase_igual_ao_comando_nao_entra", not any(f_ == "tela cheia" for f_, _ in _auto))
+confere("aprender.comando_proibido_nao_entra", not any(c_ == "desliga o computador" for _, c_ in _auto))
+confere("aprender.ja_existente_nao_duplica", not any(f_ == "abre aquele treco" for f_, _ in _auto))
+confere("aprender.reler_nao_duplica", ja_.minerar(_val, lambda: {"abre aquele treco"})["novos"] == [] and len([1 for x in ja_.ler()["itens"] if x["fala"] == "passa pro proximo clipe"]) == 1)
+confere("aprender.exemplo_aprendido_chega_ao_prompt", "passa pro proximo clipe" in ex_ap.exemplos_prompt("passa pro proximo clipe agora"), ex_ap.exemplos_prompt("passa pro proximo clipe agora"))
+confere("aprender.contagem_de_acertos", [x["vezes"] for x in ja_.ler()["itens"] if x["fala"] == "passa pro proximo clipe"] == [3])
+# uma correção em três acertos não derruba; duas derrubam
+_rodada("passa pro proximo clipe", "próximo vídeo"); jt_.sinal_do_usuario("não")
+ja_.minerar(_val, _exs)
+confere("aprender.uma_correcao_nao_derruba", ("passa pro proximo clipe", "próximo vídeo") in ja_.exemplos_para("passa pro proximo clipe"))
+_rodada("passa pro proximo clipe", "próximo vídeo"); jt_.sinal_do_usuario("errado")
+_rodada("passa pro proximo clipe", "próximo vídeo"); jt_.sinal_do_usuario("não")
+r_b = ja_.minerar(_val, _exs)
+confere("aprender.correcoes_bloqueiam_o_par", ("passa pro proximo clipe", "próximo vídeo") in r_b["bloqueados"] and ja_.exemplos_para("passa pro proximo clipe") == [], str(r_b))
+confere("aprender.bloqueado_sai_do_prompt_do_agente", ja_.bloco_agente("passa pro proximo clipe") == "")
+# a semente também é bloqueada se o Gian corrigir
+_arq_ant = ja_.ARQ; ja_.ARQ = tmp / "aprendido-bloq.json"
+ja_.semear(_val)
+jt_.apagar_tudo()
+_rodada("pula esse vídeo", "próximo vídeo"); jt_.sinal_do_usuario("não, errado")
+ja_.minerar(_val, _exs)
+confere("aprender.semente_corrigida_e_bloqueada", all(f_ != "pula esse vídeo" for f_, _ in ja_.exemplos_para("pula esse vídeo")), str(ja_.exemplos_para("pula esse vídeo")))
+ja_.ARQ = _arq_ant
+
+# --- leitura que falha por um instante não vira "vazio" (e não apaga o aprendido na próxima gravação)
+import unittest.mock as _mock_ap
+_arq_ant = ja_.ARQ; ja_.ARQ = tmp / "aprendido-transitorio.json"
+ja_.gravar({"versao": 1, "semente_versao": 1, "itens": [{"fala": "a", "cmd": "b", "origem": "auto", "vezes": 3, "falhas": 0, "ts": 1}], "bloqueados": []})
+_real_loads = ja_.json.loads
+with _mock_ap.patch.object(ja_.json, "loads", side_effect=[ValueError("lendo no meio da troca"), _real_loads(ja_.ARQ.read_text("utf-8"))]):
+    _lido = ja_.ler()
+confere("aprender.leitura_transitoria_tenta_de_novo", len(_lido["itens"]) == 1, str(_lido))
+confere("aprender.arquivo_ausente_e_vazio_sem_demora", (ja_.ARQ.unlink(), ja_.ler()["itens"])[1] == [])
+confere("aprender.arquivo_temporario_e_unico_por_thread", "get_ident()" in _insp.getsource(ja_.gravar))
+ja_.ARQ = _arq_ant
+# o caminho da interpretação por IA (jarvis_ia.interpretar_com_ia -> ctx.llm) usa o motor local do Ollama: os exemplos não vão para a nuvem
+_src_llm = _insp.getsource(je_ap.main)
+_src_llm = _src_llm[_src_llm.index("def llm(instrucao"):_src_llm.index("ctx = cmds.Contexto(falar=falar")]
+confere("ligacao.ia_usa_so_o_motor_local", "gerar_com_prazo(motor" in _src_llm and "modelo_do_momento()" in _src_llm and "nuvem" not in _src_llm.lower() and "gemini" not in _src_llm.lower(), _src_llm[:200])
+
+# --- teto e arquivo quebrado
+_arq_ant = ja_.ARQ; ja_.ARQ = tmp / "aprendido-quebrado.json"
+ja_.ARQ.write_text("{isso nao e json", "utf-8")
+confere("aprender.arquivo_quebrado_recomeca_vazio", ja_.ler()["itens"] == [] and ja_.exemplos_para("abre o chrome") == [])
+ja_.ARQ = _arq_ant
+
+# --- espelho da persona do OpenJarvis
+_pasta_e = tmp / "persona"
+_w = ja_.espelhar(soul="Seja direto.", user="# Perfil\n- Gian.", fatos=["gosta de café", "mora em Amparo", "Gosta de café"], atalhos=["meu backup", "gosta de café"],
+                  confirmados=["abre aquele navegador -> abre o chrome"], pasta=_pasta_e)
+_mem = (_pasta_e / "MEMORY.md").read_text("utf-8")
+confere("espelho.escreve_os_tres", sorted(_w) == ["MEMORY.md", "SOUL.md", "USER.md"] and (_pasta_e / "SOUL.md").read_text("utf-8").startswith(ja_.MARCA_ESPELHO))
+confere("espelho.sem_duplicar_fatos", _mem.lower().count("gosta de café") == 1 and "meu backup" in _mem and "abre aquele navegador -> abre o chrome" in _mem, _mem)
+ja_.espelhar(fatos=["gosta de café"], pasta=_pasta_e)
+confere("espelho.refazer_nao_acumula", (_pasta_e / "MEMORY.md").read_text("utf-8").lower().count("gosta de café") == 1)
+(_pasta_e / "USER.md").write_text("# meu perfil escrito à mão", "utf-8")
+ja_.espelhar(user="outro texto", pasta=_pasta_e)
+confere("espelho.arquivo_seu_nunca_e_sobrescrito", (_pasta_e / "USER.md").read_text("utf-8") == "# meu perfil escrito à mão")
+confere("espelho.nao_mexe_no_prompt_do_nanobot", "PERFIL_USUARIO" in _insp.getsource(ex_ap.espelhar_persona) and "preparar_workspace" not in _insp.getsource(ex_ap.espelhar_persona))
+
+# --- ver / apagar / resetar (tudo na pasta temporária)
+_arq_ant, _pasta_ant = ja_.ARQ, ja_.PASTA
+_p_rs = tmp / "reset"
+_p_rs.mkdir(exist_ok=True)
+ja_.ARQ, ja_.PASTA = _p_rs / "jarvis-aprendido.json", _p_rs
+(_p_rs / "jarvis-memoria.json").write_text('["fato que fica"]', "utf-8")
+(_p_rs / "jarvis-exemplos.json").write_text('[{"fala":"a","cmd":"b"}]', "utf-8")
+ja_.semear(_val)
+_rodada("abre o chrome", "abre o chrome")
+confere("ver.resumo_mostra_contagens", "Frases da semente:" in ja_.resumo() and "Traces gravados: " in ja_.resumo())
+confere("ver.resumo_separa_confirmados_dos_inativos", "jarvis-exemplos.json): 0 (antigos sem confirmação, inativos: 1)" in ja_.resumo(), ja_.resumo())
+confere("ver.ps1_mostra_a_saida_do_python", "Out-Host" in Path(__file__).with_name("aprendizado.ps1").read_text("utf-8"))
+confere("ver.cli_sem_confirmacao_nao_apaga", ja_.main(["x", "apagar", "traces"]) == 2 and jt_.contar() >= 1 and ja_.main(["x", "resetar"]) == 2)
+confere("ver.cli_ver_funciona", ja_.main(["x", "ver"]) == 0)
+_exp = tmp / "exportado" / "traces.jsonl"
+_rodada("abre o chrome", "abre o chrome")
+confere("ver.exportar_grava_jsonl", ja_.main(["x", "exportar", str(_exp)]) == 0 and json.loads(_exp.read_text("utf-8").splitlines()[0])["fala"] == "abre o chrome")
+confere("ver.tipo_desconhecido", "desconhecido" in ja_.apagar("xyz"))
+_msg = ja_.apagar("aprendido")
+confere("apagar.aprendido_faz_backup_e_mantem_a_semente", "Backup em" in _msg and any((_p_rs / "backups-aprendizado").iterdir()) and any(x["origem"] == "semente" for x in ja_.ler()["itens"]))
+_msg = ja_.apagar("tudo")
+confere("apagar.tudo_zera_traces_semente_e_exemplos", jt_.contar() == 0 and ja_.ler()["itens"] == [] and (_p_rs / "jarvis-exemplos.json").read_text("utf-8") == "[]", _msg)
+confere("apagar.tudo_NAO_apaga_os_fatos", (_p_rs / "jarvis-memoria.json").read_text("utf-8") == '["fato que fica"]')
+confere("apagar.fatos_so_quando_pedido", "jarvis-memoria.json zerado" in ja_.apagar("fatos") and (_p_rs / "jarvis-memoria.json").read_text("utf-8") == "[]")
+ja_.ARQ, ja_.PASTA = _arq_ant, _pasta_ant
+
+# --- ligações no Jarvis
+ag_ap.PRESET_ATUAL["p"] = None
+jt_.iniciar_rodada()
+ag_ap.executar_comando("abre o chrome", Ctx(), lambda x_: "Abrindo Google Chrome.", lambda m_: None, "abre o chrome")
+confere("ligacao.executar_comando_anota_o_comando", jt_._RODADA["comandos"] == [{"cmd": "abre o chrome", "status": "OK"}], str(jt_._RODADA))
+jt_.iniciar_rodada()
+ag_ap.executar_comando("desliga o computador", Ctx(), lambda x_: "x", lambda m_: None, "desliga")
+confere("ligacao.recusado_tambem_anota", jt_._RODADA["comandos"] and jt_._RODADA["comandos"][0]["status"] == "RECUSADO", str(jt_._RODADA))
+_src_main = _insp.getsource(je_ap.main)
+confere("ligacao.escuta_grava_o_trace_e_reaprende", "jarvis_traces.fechar_rodada(" in _src_main and "jarvis_aprender.depois_da_rodada(" in _src_main and "jarvis_traces.iniciar_rodada()" in _src_main)
+confere("ligacao.escuta_nao_conta_sim_nao_de_pergunta_pendente", "_PENDENTE.get(\"tipo\")" in _src_main and "jarvis_traces.sinal_do_usuario(texto)" in _src_main)
+confere("ligacao.escuta_aprende_so_sem_jogo_e_sem_privado", "privado=cmds.ficou_privado(_marca_ag)" in _src_main and "jogo=bool(_jogo_agora())" in _src_main)
+confere("ligacao.partida_semeia_e_espelha", "_iniciar_aprendizado" in _src_main and "jarvis_aprender.semear(" in _src_main and "espelhar_persona()" in _src_main)
+_src_hora = _insp.getsource(ag_ap)
+_src_hora = _src_hora[_src_hora.index("async def hora("):]
+_nuvem = _src_hora[:_src_hora.index("aprendido = jarvis_aprender.bloco_agente")]
+confere("ligacao.nuvem_nao_recebe_os_exemplos", "aprendido" not in _nuvem and "bloco_agente(self.fala_atual)" in _src_hora)
+confere("ligacao.instalador_copia_os_modulos_novos", "jarvis_traces.py" in Path(__file__).with_name("instalar-hey-jarvis.ps1").read_text("utf-8") and "jarvis_aprender.py" in Path(__file__).with_name("instalar-hey-jarvis.ps1").read_text("utf-8"))
+jt_.fechar_loja()
+
+# ===== 19/11: a IA demora/falha no resumo da pesquisa -> o Jarvis fala os resultados direto (antes: "problema de rede ou de arquivo")
+_pw_ant_d, _prazo_ant = c.pesquisar_web, c.PRAZO_RESUMO_PESQUISA
+_consultas_d: list = []
+c.pesquisar_web = lambda q, noticias=False, n=5: _consultas_d.append(q) or [
+    {"title": "GTA 6 já arrecadou US$ 3 bilhões? Veja https://x.com/a", "body": "Relatórios apontam **39 milhões** de pré-vendas " + "palavra " * 60, "date": "2026-11-18T10:00"},
+    {"title": "GTA VI impulsiona vendas", "body": "As vendas de consoles cresceram no Brasil."}]
+c.PRAZO_RESUMO_PESQUISA = 0.3
+
+
+class _CtxLento:
+    def __init__(self, espera=2.0, erro=None):
+        self.espera, self.erro = espera, erro
+        self.chamou = 0
+
+    def llm(self, instr, pergunta, longo=False, **kw):
+        self.chamou += 1
+        if self.espera:
+            threading.Event().wait(self.espera)   # (o teste global troca time.sleep por uma função que não espera)
+        if self.erro:
+            raise self.erro
+        return "Resposta tardia."
+
+
+_lento = _CtxLento()
+_t0 = time.time()
+_rd = c.responder_pesquisa(_lento, "quanto o gta 6 já lucrou", "quanto o gta 6 já lucrou", False)
+confere("busca_ia.lenta_fala_os_resultados_direto", _rd.startswith("Não consegui resumir com a IA agora, mas achei isto.") and "GTA 6 já arrecadou" in _rd and "Outro resultado: GTA VI impulsiona" in _rd, _rd)
+confere("busca_ia.nao_espera_a_IA_inteira", time.time() - _t0 < 1.5, f"{time.time() - _t0:.1f}s")
+confere("busca_ia.resposta_direta_limpa_url_e_markdown", "http" not in _rd and "**" not in _rd and "(2026-11-18)" in _rd, _rd)
+confere("busca_ia.resposta_direta_e_curta_para_voz", len(_rd) < 600, str(len(_rd)))
+confere("busca_ia.so_uma_chamada_a_IA", _lento.chamou == 1, str(_lento.chamou))
+for _exc in (TimeoutError("sem resposta em 30s"), RuntimeError("modelo caiu"), OSError("conexão")):
+    _rd2 = c.responder_pesquisa(_CtxLento(0.0, _exc), "x", "banana prata", False)
+    confere(f"busca_ia.erro_da_IA_{type(_exc).__name__}_fala_os_resultados", _rd2.startswith("Não consegui resumir com a IA agora"), _rd2)
+_ctx_t = _CtxLento(2.0)
+Ctx_ = type(Ctx())
+_x_lento = Ctx()
+_x_lento.llm = _ctx_t.llm
+_rt = c.tratar(c.Fala("pesquisa na internet quanto o GTA 6 já lucrou com as vendas"), _x_lento)
+confere("busca_ia.despachante_nao_diz_problema_de_rede", _rt is not None and "problema de rede" not in _rt and _rt.startswith("Não consegui resumir com a IA agora"), str(_rt))
+confere("busca_ia.na_internet_no_comeco_nao_vai_para_a_busca", _consultas_d[-1].startswith("quanto o GTA 6 já lucrou com as vendas") and not _consultas_d[-1].lower().startswith("na internet"), _consultas_d[-1])   # "já lucrou" ganha mês/ano (dado atual)
+c.tratar(c.Fala("pesquisa na web, de onde surgiu o halloween"), _x_lento)
+confere("busca_ia.na_web_com_virgula_tambem", _consultas_d[-1] == "de onde surgiu o halloween", _consultas_d[-1])
+c.tratar(c.Fala("pesquisa sobre o halloween na internet"), _x_lento)
+confere("busca_ia.na_internet_no_fim_continua_saindo", _consultas_d[-1] == "o halloween", _consultas_d[-1])
+c.tratar(c.Fala("pesquisa o que é um índice"), _x_lento)
+confere("busca_ia.consulta_normal_nao_muda", _consultas_d[-1] == "o que é um índice", _consultas_d[-1])
+c.tratar(c.Fala("pesquisa receita de bolo no google"), _x_lento)
+confere("busca_ia.no_google_continua_abrindo_o_navegador_e_nao_busca_aqui", "receita de bolo" not in " ".join(_consultas_d) or _consultas_d[-1] != "receita de bolo no google", _consultas_d[-1])
+# IA rápida continua resumindo normalmente (os resumos presos dos testes lentos acima não valem aqui)
+c._PRESOS.clear()
+c.PRAZO_RESUMO_PESQUISA = 5.0
+confere("busca_ia.IA_rapida_continua_resumindo", c.responder_pesquisa(_CtxLento(0.0), "x", "banana prata", False) == "Resposta tardia.")
+# resultados vazios / sem título
+confere("busca_ia.direta_sem_resultado_e_vazia", c.resposta_direta([]) == "" and c.resposta_direta([{"title": "", "body": ""}]) == "")
+confere("busca_ia.direta_so_titulo", "Só o título" in c.resposta_direta([{"title": "Só o título"}]))
+# pelo agente (ferramenta pesquisar_na_web): mesma saída, com o prefixo de "resposta pronta"
+c.PRAZO_RESUMO_PESQUISA = 0.3
+_rag = ag.pesquisar_na_web("quanto o gta 6 já lucrou", _x_lento, lambda m_: None)
+confere("busca_ia.agente_tambem_fala_os_resultados", _rag.startswith(ag.PREFIXO_PRONTO + "Não consegui resumir com a IA agora"), _rag[:120])
+confere("busca_ia.timeout_e_OSError_por_isso_nao_pode_vazar", issubclass(TimeoutError, OSError) and not issubclass(c._SemIA, OSError))
+# 2ª rodada do Tester: "sobre" depois do prefixo sai; teto de resumos presos sem corrida entre threads
+c._PRESOS.clear()
+for _frase, _esperada in [("pesquisa na internet sobre gatos", "gatos"), ("pesquisa na web a respeito de vacinas", "vacinas"), ("pesquisa sobre gatos", "gatos")]:
+    c.tratar(c.Fala(_frase), _CtxLento(0.0))
+    confere(f"busca_ia.sobre[{_frase}]", _consultas_d[-1].lower() == _esperada, _consultas_d[-1])
+c.PRAZO_RESUMO_PESQUISA = 0.15
+c._PRESOS.clear(); c._EM_CURSO["n"] = 0
+_ctx_c = _CtxLento(3.0)
+_erros_c: list = []
+
+
+def _pedir_c():
+    try:
+        for _ in range(20):
+            c.responder_pesquisa(_ctx_c, "x", "banana prata", False)
+    except Exception as exc_:  # noqa: BLE001
+        _erros_c.append(repr(exc_))
+
+
+_ths_c = [threading.Thread(target=_pedir_c) for _ in range(8)]
+[t_.start() for t_ in _ths_c]
+[t_.join() for t_ in _ths_c]
+confere("busca_ia.teto_de_presos_vale_com_pesquisas_em_paralelo", not _erros_c and _ctx_c.chamou <= c.MAX_RESUMOS_PRESOS and len(c._PRESOS) <= c.MAX_RESUMOS_PRESOS and c._EM_CURSO["n"] == 0,
+        f"{_erros_c} chamadas={_ctx_c.chamou} presos={len(c._PRESOS)} em_curso={c._EM_CURSO}")
+threading.Event().wait(3.3)
+c._PRESOS.clear()
+# achados do Tester (19/11): "online banking" / "internet explorer" não perdem o nome; "pesquisa na internet" sozinho pergunta; threads presas têm teto
+c.PRAZO_RESUMO_PESQUISA = 5.0
+for _frase, _esperada in [("pesquisa online banking", "online banking"), ("pesquisa na internet explorer", "na internet explorer"),
+                          ("pesquisa na internet quanto está o dólar", "quanto está o dólar"), ("pesquisa online de vagas de emprego", "online de vagas de emprego"),
+                          ("pesquisa na internet, de onde surgiu o halloween", "de onde surgiu o halloween"), ("pesquisa na web quem é o presidente", "quem é o presidente"),
+                          ("pesquisa na internet sobre o halloween", "o halloween")]:
+    c.tratar(c.Fala(_frase), _CtxLento(0.0))
+    confere(f"busca_ia.prefixo[{_frase}]", _consultas_d[-1].lower().startswith(_esperada.lower()) and len(_consultas_d[-1]) - len(_esperada) <= 14, f"{_consultas_d[-1]!r} != {_esperada!r}")   # pergunta de dado atual ganha mês/ano no fim
+_n_antes = len(_consultas_d)
+confere("busca_ia.na_internet_sozinho_pergunta_o_que_pesquisar", c.tratar(c.Fala("pesquisa na internet"), _CtxLento(0.0)) == "O que você quer que eu pesquise?" and len(_consultas_d) == _n_antes)
+c.PRAZO_RESUMO_PESQUISA = 0.2
+c._PRESOS.clear()
+_presos_ctx = _CtxLento(3.0)
+for _ in range(5):
+    c.responder_pesquisa(_presos_ctx, "x", "banana prata", False)
+confere("busca_ia.no_maximo_2_resumos_presos_ao_mesmo_tempo", _presos_ctx.chamou == c.MAX_RESUMOS_PRESOS == 2, str(_presos_ctx.chamou))
+confere("busca_ia.com_o_teto_cheio_ainda_fala_os_resultados", c.responder_pesquisa(_presos_ctx, "x", "banana prata", False).startswith("Não consegui resumir com a IA agora"))
+threading.Event().wait(3.3)
+c.responder_pesquisa(_CtxLento(0.0), "x", "banana prata", False)
+confere("busca_ia.depois_que_os_presos_terminam_a_IA_volta", all(not t_.is_alive() for t_ in c._PRESOS) and c.responder_pesquisa(_CtxLento(0.0), "x", "banana prata", False) == "Resposta tardia.")
+c._PRESOS.clear()
+c.pesquisar_web, c.PRAZO_RESUMO_PESQUISA = _pw_ant_d, _prazo_ant
+
+# ===== 19/11: resumo da pesquisa pela nuvem (Gemini normal, sem a busca do Google) antes do modelo local
+import jarvis_resumo_nuvem as rn_
+
+confere("nuvem.testes_nunca_falam_com_a_internet_por_padrao", _os_topo.environ.get("JARVIS_RESUMO_NUVEM") == "0" and rn_._config() is None)
+_cfg_ant, _http_ant, _modo_ant = rn_._config, rn_._http, ag.carregar_modo
+_ambiente_ant = _os_topo.environ.get("JARVIS_RESUMO_NUVEM")
+rn_._config = lambda: ("chave-falsa-de-teste", "gemini-falso")
+_chamadas_n: list = []
+
+
+def _http_ok(url, chave, corpo, prazo):
+    _chamadas_n.append((url, chave, corpo, prazo))
+    return {"candidates": [{"content": {"parts": [{"thought": True, "text": "pensando..."},
+                                                   {"text": "O GTA 6 vendeu **39 milhões** de cópias. Veja https://x.com/a"}]}}]}
+
+
+rn_._http = _http_ok
+rn_._ESTADO.update(pausado_ate=0.0, ultimo_erro="")
+_r = rn_.resumir("Resuma.", "quanto o gta 6 já lucrou", "1. T: corpo dos resultados")
+confere("nuvem.resume_limpa_markdown_url_e_ignora_o_pensamento", _r == "O GTA 6 vendeu 39 milhões de cópias. Veja", _r)
+_url, _chave, _corpo, _prazo = _chamadas_n[-1]
+_texto_enviado = json.dumps(_corpo, ensure_ascii=False)
+confere("nuvem.manda_so_a_pergunta_e_os_resultados", "quanto o gta 6 já lucrou" in _texto_enviado and "corpo dos resultados" in _texto_enviado and "tools" not in _corpo
+        and "google_search" not in _texto_enviado, _texto_enviado[:200])
+confere("nuvem.chave_so_no_cabecalho_nunca_na_url_nem_no_corpo", "chave-falsa" not in _url and "chave-falsa" not in _texto_enviado and _chave == "chave-falsa-de-teste")
+confere("nuvem.endereco_fixo_https_do_gemini", _url.startswith("https://generativelanguage.googleapis.com/v1beta/models/gemini-falso:generateContent"), _url)
+confere("nuvem.limite_de_tokens_e_prazo", _corpo["generationConfig"]["maxOutputTokens"] == rn_.MAX_TOKENS and _prazo == rn_.PRAZO)
+rn_.resumir("x", "pergunta", "r" * 50000)
+confere("nuvem.limita_o_tamanho_enviado", len(json.dumps(_chamadas_n[-1][2])) < 8000)
+# achados do Tester (19/11): dado pessoal nos TRECHOS da busca sai antes do envio; lembrete/nota/agenda não vão
+_http_pii: list = []
+rn_._http = lambda url, chave, corpo, prazo: _http_pii.append(json.dumps(corpo, ensure_ascii=False)) or {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+_trechos_pii = ("1. Lista: CPF 123.456.789-00, cpf 12345678900, CNPJ 12.345.678/0001-95, cartão 4111 1111 1111 1111, joao.silva@exemplo.com.br, "
+                "telefone (11) 91234-5678, +55 11 91234-5678, 91234-5678, 3333-4444. Mas 39 milhões em 2026 e a margem de 18,5% ficam.")
+rn_.resumir("x", "quem foi o cliente", _trechos_pii)
+_env = _http_pii[-1]
+for _dado in ["123.456.789-00", "12345678900", "12.345.678/0001-95", "4111 1111 1111 1111", "joao.silva@exemplo.com.br", "91234-5678", "3333-4444"]:
+    confere(f"nuvem.trechos_sem[{_dado}]", _dado not in _env, _env[:300])
+confere("nuvem.trechos_mantem_o_que_nao_e_dado_pessoal", "39 milhões" in _env and "2026" in _env and "18,5%" in _env and "[dado removido]" in _env, _env[:300])
+confere("nuvem.anos_seguidos_nao_sao_telefone", rn_.limpar_trechos("de 2023 2024 2025") == "de 2023 2024 2025", rn_.limpar_trechos("de 2023 2024 2025"))
+_n_pii = len(_http_pii)
+for _p in ["meu lembrete de amanhã", "o que eu anotei nas minhas notas", "o que tem na minha agenda", "o que você tem na memória"]:
+    confere(f"nuvem.nunca_envia[{_p}]", rn_.resumir("x", _p, "r") == "" and len(_http_pii) == _n_pii)
+rn_._http = _http_ok
+rn_._ESTADO.update(pausado_ate=0.0, ultimo_erro="")
+confere("nuvem.estado_tem_trava", hasattr(rn_, "_TRAVA") and "_TRAVA" in _insp.getsource(rn_.resumir))
+# sensível, WhatsApp, "só local", desligado, sem chave: NUNCA vai
+_n0 = len(_chamadas_n)
+for _p in ["qual a senha do meu banco", "meu cpf 123 é válido", "chave pix da loja", "o que a mensagem do cliente quer dizer", "resume o whatsapp"]:
+    confere(f"nuvem.nunca_envia[{_p}]", rn_.resumir("x", _p, "resultado") == "" and len(_chamadas_n) == _n0)
+ag.carregar_modo = lambda *a, **k: "local"
+rn_._config = _cfg_ant   # o _config REAL deve respeitar o modo "só local"
+_os_topo.environ["JARVIS_RESUMO_NUVEM"] = "1"
+confere("nuvem.modo_so_local_nunca_usa_a_nuvem", rn_._config() is None and rn_.resumir("x", "pergunta", "r") == "" and len(_chamadas_n) == _n0)
+ag.carregar_modo = _modo_ant
+_os_topo.environ["JARVIS_RESUMO_NUVEM"] = "0"
+confere("nuvem.variavel_zero_desliga", rn_._config() is None)
+_os_topo.environ["JARVIS_RESUMO_NUVEM"] = _ambiente_ant
+rn_._config = lambda: ("chave-falsa-de-teste", "gemini-falso")
+# falhas: 429/5xx/prazo/vazio -> "" e pausa; nunca levanta
+rn_._ESTADO.update(pausado_ate=0.0, ultimo_erro="")
+
+
+def _http_429(url, chave, corpo, prazo):
+    raise urllib.error.HTTPError(url, 429, "quota", {}, None)
+
+
+import urllib.error  # noqa: E402
+rn_._http = _http_429
+confere("nuvem.erro_429_devolve_vazio_e_nao_levanta", rn_.resumir("x", "pergunta", "r") == "" and "429" in rn_._ESTADO["ultimo_erro"])
+rn_._http = _http_ok
+_n1 = len(_chamadas_n)
+confere("nuvem.depois_da_falha_descansa_sem_tentar_de_novo", rn_.resumir("x", "pergunta", "r") == "" and len(_chamadas_n) == _n1 and not rn_.disponivel("pergunta"))
+rn_._ESTADO["pausado_ate"] = time.time() - 1
+confere("nuvem.descanso_depois_da_falha_e_de_30s", rn_.PAUSA_APOS_FALHA == 30.0)
+confere("nuvem.depois_da_pausa_volta", rn_.resumir("x", "pergunta", "r") != "")
+rn_._http = lambda *a, **k: {"candidates": [{"content": {"parts": [{"thought": True, "text": "só pensei"}]}, "finishReason": "MAX_TOKENS"}]}
+confere("nuvem.resposta_vazia_devolve_vazio", rn_.resumir("x", "pergunta", "r") == "")
+rn_._ESTADO["pausado_ate"] = 0.0
+for _lixo in ({}, {"candidates": []}, {"candidates": [{}]}, {"candidates": [{"content": {}}]}, None):
+    rn_._http = (lambda *a, _l=_lixo, **k: _l)
+    confere(f"nuvem.resposta_estranha_nao_levanta[{str(_lixo)[:25]}]", rn_.resumir("x", "pergunta", "r") == "")
+    rn_._ESTADO["pausado_ate"] = 0.0
+# integração: a pesquisa usa a nuvem ANTES do modelo local
+rn_._http = _http_ok
+rn_._ESTADO.update(pausado_ate=0.0, ultimo_erro="")
+_pw_n, _prazo_n = c.pesquisar_web, c.PRAZO_RESUMO_PESQUISA
+c.pesquisar_web = lambda q, noticias=False, n=5: [{"title": "GTA 6", "body": "vendas " * 30, "date": "2026-11-18T10:00"}]
+_ctx_local = _CtxLento(0.0)
+_resp = c.responder_pesquisa(_ctx_local, "quanto o gta 6 já lucrou", "quanto o gta 6 já lucrou", False)
+confere("nuvem.pesquisa_usa_a_nuvem_primeiro_e_nao_chama_o_modelo_local", _resp.startswith("O GTA 6 vendeu 39 milhões") and _ctx_local.chamou == 0, f"{_resp} {_ctx_local.chamou}")
+rn_._http = _http_429
+rn_._ESTADO["pausado_ate"] = 0.0
+_ctx_local = _CtxLento(0.0)
+confere("nuvem.se_a_nuvem_falha_o_modelo_local_resume", c.responder_pesquisa(_ctx_local, "x", "banana prata", False) == "Resposta tardia." and _ctx_local.chamou == 1)
+rn_._ESTADO["pausado_ate"] = 0.0
+c.PRAZO_RESUMO_PESQUISA = 0.2
+_ctx_travado = _CtxLento(3.0)
+c._PRESOS.clear(); c._EM_CURSO["n"] = 0
+confere("nuvem.nuvem_e_local_falham_fala_os_resultados", c.responder_pesquisa(_ctx_travado, "x", "banana prata", False).startswith("Não consegui resumir com a IA agora"))
+c._PRESOS.clear()
+rn_._http = lambda *a, **k: {"candidates": [{"content": {"parts": [{"text": "Não encontrei nada sobre isso."}]}}]}
+rn_._ESTADO["pausado_ate"] = 0.0
+_ctx_local = _CtxLento(0.0)
+c.PRAZO_RESUMO_PESQUISA = 5.0
+confere("nuvem.resposta_fraca_da_nuvem_tenta_a_variante_e_o_local", c.responder_pesquisa(_ctx_local, "o que é banana prata", "o que é banana prata", False) is not None)
+c.pesquisar_web, c.PRAZO_RESUMO_PESQUISA = _pw_n, _prazo_n
+rn_._config, rn_._http = _cfg_ant, _http_ant
+rn_._ESTADO.update(pausado_ate=0.0, ultimo_erro="")
+confere("nuvem.codigo_nao_grava_nem_imprime", "print(" not in _insp.getsource(rn_) and "write_text" not in _insp.getsource(rn_) and "open(" not in _insp.getsource(rn_).replace("urlopen(", ""))
+confere("nuvem.sem_busca_do_google_no_pedido", "google_search" not in _insp.getsource(rn_.resumir))
+confere("nuvem.instalador_copia_o_modulo", "jarvis_resumo_nuvem.py" in (Path(__file__).resolve().parent / "instalar-hey-jarvis.ps1").read_text("utf-8-sig"))
+
+# ===== 20/11: "Vou pesquisar..." sem chamar a ferramenta (o Gian teve que perguntar de novo) -> pesquisa de verdade, uma vez
+_pesqs: list = []
+_PRONTA = ag.PREFIXO_PRONTO + "O GTA 6 já arrecadou cerca de 1,84 bilhão de dólares."
+for _ped, _resp_modelo, _esperada_pesquisa in [
+        ("Quanto que o GTA 6 já faturou com as vendas?", "Vou pesquisar quanto o GTA 6 já faturou com as vendas.", True),
+        ("Qual é o resultado?", "Não tenho acesso aos dados exatos de vendas do GTA 6.", True),
+        ("quem foi o primeiro presidente do brasil", "Não sei dizer ao certo.", True),
+        ("abre o chrome", "Vou abrir o Chrome.", False),
+        ("me conta uma piada", "Claro, senhor. Um programador entra num bar.", False),
+        ("qual a minha senha do banco", "Não tenho acesso a isso.", False),
+        ("lê a mensagem do whatsapp", "Vou pesquisar.", False),
+        ("tira um print", "Não tenho acesso à tela.", False)]:
+    _pesqs.clear()
+    _a, _bx = _agente([_simples(_resp_modelo)] * 3, pesquisar=lambda p_: _pesqs.append(p_) or _PRONTA)   # (o 'Vou abrir' dispara a 2ª tentativa exigindo a ferramenta)
+    _r = _a.perguntar(_ped)
+    confere(f"promete.pesquisa[{_ped[:28]}]", bool(_pesqs) == _esperada_pesquisa, f"{_pesqs} {_r.texto}")
+    if _esperada_pesquisa:
+        confere(f"promete.fala_a_resposta_pronta[{_ped[:28]}]", _r.texto == "O GTA 6 já arrecadou cerca de 1,84 bilhão de dólares." and ag.NOME_PESQUISAR in _r.ferramentas and _pesqs == [_ped], _r.texto)
+    else:
+        confere(f"promete.nao_pesquisa_nem_fala_a_pesquisa[{_ped[:28]}]", "arrecadou" not in _r.texto and ag.NOME_PESQUISAR not in _r.ferramentas, _r.texto)   # ("abre o chrome": a trava antiga troca o texto por "Não consegui fazer isso")
+# achados do Tester (20/11): perguntas pessoais, do PC, do trabalho e de clientes NUNCA viram pesquisa na internet; modo "só local" também não
+for _ped, _resp_m in [("como você está?", "Não sei como estou."), ("quem é você?", "Não sei."), ("o que você acha?", "Não tenho opinião."),
+                      ("quantas vezes eu falei com você?", "Não tenho acesso ao histórico."), ("qual é a minha placa de vídeo?", "Não tenho acesso aos dados do seu PC."),
+                      ("qual o nome do meu PC?", "Vou pesquisar."), ("qual o erro do Manager Gold 1234?", "Não sei."),
+                      ("quanto deu a nota fiscal 45678?", "Não sei."), ("qual o saldo da Maria Silva?", "Não tenho acesso."),
+                      ("qual o compromisso de amanhã?", "Vou verificar sua agenda."), ("qual o chamado mais antigo do tomticket?", "Não sei."),
+                      ("você está bem?", "Vou pesquisar."), ("me explica isso?", "Não sei.")]:
+    confere(f"promete.nao_vai_a_internet[{_ped}]", ag.deveria_pesquisar(_ped, _resp_m, []) is False, _ped)
+for _ped, _resp_m in [("quanto o gta 6 já faturou?", "Vou pesquisar."), ("quem ganhou o jogo do corinthians ontem", "Não tenho acesso a dados em tempo real."),
+                      ("qual é o resultado?", "Não tenho acesso aos dados exatos.")]:
+    confere(f"promete.continua_pesquisando[{_ped}]", ag.deveria_pesquisar(_ped, _resp_m, []) is True, _ped)
+for _ped in ["qual o preço da gasolina nos Estados Unidos?", "qual a nota de corte do Enem?", "quanto custa o notebook Dell XPS?"]:
+    confere(f"promete.publica_continua_pesquisando[{_ped}]", ag.deveria_pesquisar(_ped, "Vou pesquisar.", []) is True, _ped)
+confere("promete.nota_fiscal_continua_bloqueada", ag.deveria_pesquisar("quanto deu a nota fiscal 45678?", "Não sei.", []) is False)
+_pesqs.clear()
+_a, _bx = _agente([_simples("Vou pesquisar quanto o GTA 6 já faturou.")], pesquisar=lambda p_: _pesqs.append(p_) or _PRONTA)
+_a.modo = "local"
+_a.perguntar("quanto o gta 6 já faturou")
+confere("promete.modo_so_local_nao_pesquisa", _pesqs == [])
+# se o modelo JÁ chamou a ferramenta, não pesquisa de novo
+_pesqs.clear()
+_a, _bx = _agente([_simples("Vou pesquisar. Achei: 1 bilhão.", tools=[ag.NOME_PESQUISAR])], pesquisar=lambda p_: _pesqs.append(p_) or _PRONTA)
+_a.perguntar("quanto o gta 6 já faturou")
+confere("promete.nao_repete_se_o_modelo_ja_pesquisou", _pesqs == [])
+# a pesquisa de reserva falhar não derruba a resposta do modelo
+def _quebra_pesq(p_):
+    raise RuntimeError("sem rede")
+_a, _bx = _agente([_simples("Vou pesquisar quanto custa.")], pesquisar=_quebra_pesq)
+confere("promete.reserva_que_falha_mantem_a_resposta", _a.perguntar("quanto custa um ssd").texto == "Vou pesquisar quanto custa.")
+_a, _bx = _agente([_simples("Vou pesquisar quanto custa.")], pesquisar=lambda p_: "ERRO: faltou a pergunta.")
+confere("promete.reserva_com_ERRO_mantem_a_resposta", _a.perguntar("quanto custa um ssd").texto == "Vou pesquisar quanto custa.")
+confere("promete.prompt_manda_chamar_a_ferramenta", "NUNCA diga \"vou\npesquisar\" sem chamar a ferramenta" in ag.PROMPT_SISTEMA)
+confere("promete.ja_faturou_busca_o_recente", bool(c._RE_DEPENDE_DA_DATA.search("quanto que o gta 6 já faturou com as vendas")))
+
+# ===== 23/11: o Gian chamava 2-3 vezes. Log: 47 avisos "muita fala seguida" (cota cheia ignorava a chamada) e ~2 s de microfone fechado depois do "Jarvis"
+# cota: uma fala CURTA (só "Jarvis") tem reserva própria mesmo com a cota cheia
+_CURTA = _voz(8)   # ~0,6 s de fala
+_FALAS_CURTAS = _silencio(14)
+for _ in range(ch.MAX_POR_MINUTO + 5):
+    _FALAS_CURTAS += _voz(20) + _silencio(12)   # (falas "normais", mais longas que a reserva, enchem a cota)
+_FALAS_CURTAS += _CURTA + _silencio(12)         # e então uma fala curta: o "Jarvis"
+_resp_c = ["conversa"] * ch.MAX_POR_MINUTO + ["Jarvis"]   # (as falas longas além da cota nem chegam ao Whisper)
+r_, tr_, _r, msgs_ = _rodar_chamada(_FALAS_CURTAS, _resp_c, relogio=lambda: 1000.0)
+confere("chamada.cota_cheia_a_fala_curta_ainda_acorda", r_ == "" and len(tr_) == ch.MAX_POR_MINUTO + 1, f"{r_!r} {len(tr_)}")
+confere("chamada.reserva_so_para_fala_curta", ch.RESERVA_CURTA > 0 and ch.BLOCOS_CURTA * ch.BLOCO / ch.TAXA < 2.2)
+_FALAS_LONGAS = _silencio(14)
+for _ in range(ch.MAX_POR_MINUTO + 5):
+    _FALAS_LONGAS += _voz(20) + _silencio(12)
+_FALAS_LONGAS += _voz(30) + _silencio(12)       # fala longa com a cota cheia: continua ignorada
+r_, tr_, _r, msgs_ = _rodar_chamada(_FALAS_LONGAS, ["conversa"] * (ch.MAX_POR_MINUTO + 6), relogio=lambda: 1000.0)
+confere("chamada.cota_cheia_fala_longa_continua_ignorada", len(tr_) == ch.MAX_POR_MINUTO, str(len(tr_)))
+# sessão do microfone aberta depois do nome
+import queue as _qq
+
+
+class _FakeStream:
+    def __init__(self):
+        self.parou = self.fechou = False
+
+    def stop(self):
+        self.parou = True
+
+    def close(self):
+        self.fechou = True
+
+
+def _sessao_com(blocos, idade=0.0):
+    ch.fechar_sessao()
+    fila_ = _qq.Queue()
+    for b_ in blocos:
+        fila_.put(b_)
+    st_ = _FakeStream()
+    ch._SESSAO.update(stream=st_, fila=fila_, ts=time.time() - idade)
+    return st_, fila_
+
+
+ch._MEMORIA["piso"] = 8.0
+_st, _fl = _sessao_com(_silencio(20, nivel=3))
+confere("sessao.so_silencio_nao_esta_falando", ch.sessao_aberta() and ch.ja_esta_falando() is False)
+_st, _fl = _sessao_com(_silencio(10, nivel=3) + _voz(6) + _silencio(4, nivel=3))
+confere("sessao.fala_na_fila_e_detectada_sem_consumir", ch.ja_esta_falando() is True and _fl.qsize() == 20)
+_st, _fl = _sessao_com(_silencio(10, nivel=3) + _voz(1) + _silencio(10, nivel=3))
+confere("sessao.um_estalo_nao_conta", ch.ja_esta_falando() is False)
+_st, _fl = _sessao_com(_silencio(10, nivel=3) + _voz(10, nivel=100))
+confere("sessao.voz_baixa_com_piso_baixo_conta", ch.ja_esta_falando() is True)
+confere("sessao.ganho_conta", (_sessao_com(_silencio(10, nivel=3) + _voz(6, nivel=40)), ch.ja_esta_falando(lambda: 1.0), ch.ja_esta_falando(lambda: 4.0))[1:] == (False, True))
+_st, _fl = _sessao_com(_silencio(5, nivel=3))
+confere("sessao.esvaziar_fila_conta_e_limpa", ch.esvaziar_fila() == 5 and _fl.qsize() == 0)
+_st, _fl = _sessao_com(_silencio(5, nivel=3))
+_tomada = ch.tomar_sessao()
+confere("sessao.tomar_devolve_a_fila_e_o_stream", _tomada is not None and _tomada[0] is _fl and _tomada[1] is _st)
+ch.fechar_sessao()
+confere("sessao.fechar_para_e_fecha_o_microfone", _st.parou and _st.fechou and not ch.sessao_aberta() and ch.tomar_sessao() is None)
+_st, _fl = _sessao_com(_silencio(5, nivel=3), idade=ch.VALIDADE_SESSAO_S + 1)
+confere("sessao.velha_e_fechada_e_nao_usada", ch.tomar_sessao() is None and _st.fechou)
+confere("sessao.sem_sessao_nao_esta_falando", (ch.fechar_sessao(), ch.ja_esta_falando(), ch.esvaziar_fila())[1:] == (False, 0))
+# gravar_fala com a fala já na fila: ninguém perde o começo (descartar=0) / o eco do bipe é descartado (descartar=2)
+_pre = _silencio(3, nivel=3) + _voz(14) + _silencio(30, nivel=3)
+_w0 = ch.gravar_fala(iter(_pre), espera_inicio=5.0, silencio_fim=1.2, piso_inicial=8.0, descartar=0)
+_w2 = ch.gravar_fala(iter(_voz(2) + _silencio(1, nivel=3) + _voz(14) + _silencio(30, nivel=3)), espera_inicio=5.0, silencio_fim=1.2, piso_inicial=8.0, descartar=2)
+confere("sessao.sem_bipe_descartar_zero_pega_a_fala_toda", _w0 is not None and len(_w0) - 44 >= 14 * ch.BLOCO * 2)
+confere("sessao.com_bipe_descartar_dois_ignora_o_eco", _w2 is not None)
+# integração na escuta
+_f_c = _insp.getsource(je)
+confere("sessao.escuta_mantem_o_microfone_aberto_depois_do_nome", "manter_aberto=True" in _f_c)
+confere("sessao.escuta_pula_o_bipe_se_ja_esta_falando", "def sinalizar_ouvindo" in _f_c and "jarvis_chamada.ja_esta_falando(lambda: GANHO)" in _f_c and "sem bipe, gravo direto" in _f_c)
+confere("sessao.bipe_normal_esvazia_a_fila", "jarvis_chamada.esvaziar_fila()" in _f_c)
+confere("sessao.gravacao_usa_a_sessao_so_na_primeira", "usar_sessao=not seguir" in _f_c and "descartar=0 if (not seguir and pulou_bipe) else 2" in _f_c)
+confere("sessao.sempre_fecha_o_microfone", "jarvis_chamada.fechar_sessao()" in _insp.getsource(je) and "finally:\n                    jarvis_chamada.fechar_sessao()" in _f_c)
+confere("sessao.erro_no_laco_principal_fecha_o_microfone", _f_c.count("jarvis_chamada.fechar_sessao()") >= 4 and "except KeyboardInterrupt:\n            jarvis_chamada.fechar_sessao()" in _f_c)
+confere("sessao.esperar_aceita_manter_aberto", "manter_aberto" in _insp.getsource(ch.esperar) and "_SESSAO.update(" in _insp.getsource(ch.esperar) and "stream.close()" in _insp.getsource(ch.esperar))
+ch.fechar_sessao()
+
+# ===== 23/11: "Jarvis, isso é um jogo" (Zelda: sem o jogo na lista o Jarvis segurava ~9 GB da placa e o jogo dava lag)
+import jarvis_hud as hud_j
+import jarvis_otimizar as o_j
+
+hud_j.ARQ_JOGOS = tmp / "jogos-teste.json"   # (jarvis_hud é recarregado no meio da suíte: o caminho precisa ser fixado AQUI, antes de qualquer gravação)
+confere("jogos.arquivo_isolado_nos_testes", str(hud_j.ARQ_JOGOS).startswith(str(tmp)), str(hud_j.ARQ_JOGOS))
+hud_j.ARQ_JOGOS.unlink(missing_ok=True)
+_jogo_ant_j, _frente_ant = hud_j.jogo_aberto, o_j._processo_da_frente
+confere("jogos.lista_vazia_no_comeco", hud_j.jogos_do_usuario() == {})
+o_j._processo_da_frente = lambda: "zeldagame"
+r_ = rodar("isso é um jogo")
+confere("jogos.ensina_o_processo_da_frente", "Guardei zeldagame como jogo" in (r_ or "") and hud_j.jogos_do_usuario() == {"zeldagame": "zeldagame"}, str(r_))
+confere("jogos.arquivo_gravado_como_json", json.loads(hud_j.ARQ_JOGOS.read_text("utf-8")) == {"zeldagame": "zeldagame"})
+for _f in ["esse é um jogo", "adiciona esse jogo", "guarda esse jogo", "marca isso como jogo", "isso aqui é um jogo", "registra esse jogo", "esse programa é um jogo"]:
+    confere(f"jogos.frase_ensinar[{_f}]", (rodar(_f) or "").startswith("O zeldagame já era um jogo"), str(rodar(_f)))
+
+
+class _P:
+    def __init__(self, n):
+        self.info = {"name": n}
+
+
+import types as _tp_j
+_psu = _tp_j.SimpleNamespace(process_iter=lambda attrs=None: [_P("explorer.exe"), _P("ZeldaGame.exe")], Error=Exception)
+_antes_psutil = sys.modules.get("psutil")
+sys.modules["psutil"] = _psu
+hud_j._jogo_cache.update(t=0.0, nome=None)
+confere("jogos.detecta_o_jogo_ensinado_pelo_processo", hud_j._jogo_por_processo() == "zeldagame", str(hud_j._jogo_por_processo()))
+sys.modules["psutil"] = _tp_j.SimpleNamespace(process_iter=lambda attrs=None: [_P("explorer.exe")], Error=Exception)
+hud_j._jogo_cache.update(t=0.0, nome=None)
+confere("jogos.sem_o_processo_nao_detecta", hud_j._jogo_por_processo() is None)
+if _antes_psutil is not None:
+    sys.modules["psutil"] = _antes_psutil
+else:
+    del sys.modules["psutil"]
+hud_j._jogo_cache.update(t=0.0, nome=None)
+hud_j.registrar_jogo("yuzu", "Yuzu")
+confere("jogos.nome_amigavel_fica_guardado", hud_j.jogos_do_usuario().get("yuzu") == "Yuzu")
+# programas comuns nunca viram jogo
+for _prog in ["chrome", "explorer", "Code", "firefox", "spotify", "discord", "python", "windowsterminal", "steamwebhelper"]:
+    o_j._processo_da_frente = (lambda p_=_prog: p_)
+    confere(f"jogos.recusa_programa_comum[{_prog}]", "programa comum" in (rodar("isso é um jogo") or "") and _prog.lower() not in hud_j.jogos_do_usuario(), _prog)
+o_j._processo_da_frente = lambda: "helldivers2"
+confere("jogos.jogo_fixo_ja_e_conhecido", "já era um jogo" in (rodar("isso é um jogo") or "") and "helldivers2" not in hud_j.jogos_do_usuario())
+o_j._processo_da_frente = lambda: ""
+confere("jogos.sem_janela_na_frente_pede_para_tentar_de_novo", "Não consegui ver qual programa" in (rodar("isso é um jogo") or ""))
+o_j._processo_da_frente = lambda: "zeldagame"
+confere("jogos.esquece_esse_jogo", "não é mais um jogo" in (rodar("esquece esse jogo") or "") and "zeldagame" not in hud_j.jogos_do_usuario())
+confere("jogos.esquecer_o_que_nao_estava_na_lista", "não estava na minha lista" in (rodar("esquece esse jogo") or ""))
+o_j._processo_da_frente = lambda: "yuzu"
+confere("jogos.isso_nao_e_um_jogo_tambem_esquece", "não é mais um jogo" in (rodar("isso não é um jogo") or ""))
+hud_j.registrar_jogo("zeldagame", "Zelda")
+lista = rodar("quais jogos você conhece") or ""
+confere("jogos.lista_cita_fixos_e_ensinados", "Helldivers 2" in lista and "Zelda" in lista, lista)
+hud_j.ARQ_JOGOS.write_text("{lixo", "utf-8")
+confere("jogos.arquivo_quebrado_vira_lista_vazia", hud_j.jogos_do_usuario() == {})
+hud_j.ARQ_JOGOS.unlink(missing_ok=True)
+# achados do Tester: json editado à mão com programa comum não vale; arquivo ilegível ganha .bak; mais programas de trabalho recusados
+hud_j.ARQ_JOGOS.write_text(json.dumps({"Explorer.EXE": "x", " chrome ": "y", "zeldagame": "Zelda", "": "z"}), "utf-8")
+confere("jogos.json_a_mao_com_programa_comum_e_ignorado", hud_j.jogos_do_usuario() == {"zeldagame": "Zelda"}, str(hud_j.jogos_do_usuario()))
+hud_j.ARQ_JOGOS.write_text("{lixo", "utf-8")
+hud_j.registrar_jogo("yuzu", "Yuzu")
+confere("jogos.arquivo_ilegivel_vira_bak_antes_de_regravar", hud_j.ARQ_JOGOS.with_suffix(".bak").exists() and hud_j.jogos_do_usuario() == {"yuzu": "Yuzu"})
+for _tp in ["mstsc", "ssms", "ms-teams", "putty", "winscp", "acrord32", "tailscale", "managergold"]:
+    confere(f"jogos.programa_de_trabalho_nunca_vira_jogo[{_tp}]", hud_j.registrar_jogo(_tp) == "nao" and _tp not in hud_j.jogos_do_usuario(), _tp)
+hud_j.ARQ_JOGOS.write_text(json.dumps({f"p{i}": "x" for i in range(500)}), "utf-8")
+confere("jogos.arquivo_grande_tem_teto", len(hud_j.jogos_do_usuario()) == 200)
+hud_j.ARQ_JOGOS.unlink(missing_ok=True)
+# frases parecidas que NÃO são o comando (outros comandos continuam intactos)
+for _fr in ["quanto é o jogo de ontem", "abre o jogo", "isso é um jogo de tabuleiro muito bom de jogar", "modo jogo", "vou jogar"]:
+    confere(f"jogos.nao_confunde[{_fr}]", c._jogos_ensinados(c.Fala(_fr), Ctx()) is None, _fr)
+confere("jogos.modo_jogo_continua_funcionando", "modo jogo" in (rodar("modo jogo") or "").lower() or "já está ligado" in (rodar("modo jogo") or ""))
+c.ligar_modo_jogo(False)
+o_j._processo_da_frente = _frente_ant
+confere("jogos.handler_registrado_logo_apos_o_modo_jogo", c.HANDLERS.index(c._jogos_ensinados) == c.HANDLERS.index(c._modo_jogo) + 1)
+confere("jogos.hud_nao_deixa_o_jarvis_ou_navegador_virar_jogo", all(x in hud_j.NAO_E_JOGO for x in ("jarvis", "chrome", "firefox", "explorer", "python", "code", "steam")))
+
+# ===== 23/11: "Parar" depois de o Jarvis falar parou a MÚSICA do Gian; comentário ("Não, eu não vou cair na sexta") repetiu a pesquisa inteira
+_fim_ant = dict(c.FALA_RECENTE)
+c.FALA_RECENTE["fim"] = time.time()
+for _fr in ["parar", "pare", "chega", "já chega", "silêncio", "cala a boca", "para com isso", "calma", "espera"]:
+    EV.clear()
+    _r_calar = rodar(_fr)
+    confere(f"calar.logo_depois_de_falar_nao_mexe_na_midia[{_fr}]", _r_calar == "" and not EV, f"{_r_calar!r} {EV}")
+c.FALA_RECENTE["fim"] = time.time() - c.FALA_RECENTE_S - 1
+EV.clear()
+rodar("parar")
+confere("calar.sem_fala_recente_parar_continua_pausando_a_musica", any(e_[0] == "tecla" and e_[1] == c.VK_PLAY_PAUSA for e_ in EV), str(EV))
+c.FALA_RECENTE["fim"] = time.time()
+for _fr in ["pausa a música", "para a música", "pausa o vídeo", "pausa"]:
+    EV.clear()
+    rodar(_fr)
+    confere(f"calar.pedido_explicito_de_midia_continua_valendo[{_fr}]", any(e_[0] == "tecla" and e_[1] == c.VK_PLAY_PAUSA for e_ in EV), f"{_fr} {EV}")
+confere("calar.handler_e_o_primeiro_depois_do_aprendizado", c.HANDLERS.index(c._calar) == len(c.jarvis_extras.HANDLERS_PRIMEIROS))
+confere("calar.falar_marca_o_fim_da_fala", "cmds.FALA_RECENTE[\"fim\"] = time.time()" in _insp.getsource(je))
+c.FALA_RECENTE.update(_fim_ant)
+for _com in ["Não, eu não vou cair na sexta-feira.", "ah, entendi", "valeu", "Sim.", "ok", "nossa que pena", "então tá",
+             "aham", "uhum", "pode ser", "show de bola", "fechou", "bacana", "tudo bem", "boa"]:
+    confere(f"comentario.e_comentario[{_com}]", ag.e_comentario(_com) is True, _com)
+confere("calar.fala_de_timer_ou_celular_nao_marca", "if threading.current_thread() is threading.main_thread():   # fala de timer" in _insp.getsource(je))
+for _perg in ["ah e o placar do jogo", "valeu, e a previsão do tempo amanhã", "ok, e amanhã vai chover", "ok, e o dólar", "nossa, e o preço do ps5",
+              "Tem algum feriado nacional em janeiro?", "Não, quanto custa o dólar?", "ah, quem ganhou ontem", "pesquisa o preço do ps5", "valeu, e o dólar hoje?",
+              "Quanto que o GTA 6 já faturou?", "", "abre o chrome", "qual a previsão do tempo"]:
+    confere(f"comentario.pergunta_nao_e_comentario[{_perg}]", ag.e_comentario(_perg) is False, _perg)
+_log_pc: list = []
+_rc = ag.pesquisar_na_web("feriados nacionais janeiro 2027", Ctx(), _log_pc.append, "Não, eu não vou cair na sexta-feira.")
+confere("comentario.ferramenta_recusa_pesquisar_de_novo", _rc.startswith("ERRO: o Gian só fez um comentário") and any("só comentou" in x_ for x_ in _log_pc), _rc)
+confere("comentario.prompt_explica", "comentário ou reação do Gian" in ag.PROMPT_SISTEMA)
+confere("comentario.escuta_passa_a_fala_para_a_ferramenta", "agente.fala_atual)" in _insp.getsource(je) and "pesquisar_na_web(p, jarvis_remoto.ctx_da_vez(ctx), log_agente, agente.fala_atual)" in _insp.getsource(je))
+
+# ===== 23/11: "valida se isso que eu selecionei é verdade" (o Jarvis pesquisava a FRASE e explicava o que é "verdade" em filosofia)
+_sel_ant, _janela_ant, _pw_v, _prazo_v = ex._copiar_selecionado, ex._janela_da_frente, c.pesquisar_web, c.PRAZO_RESUMO_PESQUISA
+_buscas_v: list = []
+_RES_V = [{"title": "GTA 6 já vendeu 19 milhões de cópias, diz Sensor Tower", "body": "Estimativa da Sensor Tower: 19,05 milhões de unidades no lançamento.",
+           "date": "2026-11-19T10:00", "href": "https://forbes.example/a"},
+          {"title": "Vendas de GTA 6", "body": "A Rockstar ainda não divulgou números oficiais.", "href": "https://g1.example/b"}]
+c.pesquisar_web = lambda q, noticias=False, n=5: _buscas_v.append((q, noticias)) or list(_RES_V)
+ex._janela_da_frente = lambda: (0, "Notícia - Chrome", "chrome")
+_TEXTO_V = "O GTA 6 já vendeu 19 milhões de cópias no lançamento, segundo a Sensor Tower."
+ex._copiar_selecionado = lambda nome: _TEXTO_V
+_chamou_llm: list = []
+
+
+def _ctx_v(resposta="É parcialmente verdadeiro. A Forbes Brasil cita 19 milhões, mas a Rockstar não confirmou."):
+    x_ = Ctx()
+    x_.llm = lambda instr, perg, longo=False, **kw: _chamou_llm.append((instr, perg)) or resposta
+    return x_
+
+
+for _fr in ["pesquisa isso que eu selecionei, valida se é verdadeiro ou não", "valida se o que eu selecionei é verdade", "confere se o que eu copiei é fake news",
+            "verifica se esse texto é verdadeiro", "checa se essa notícia é falsa", "isso que eu selecionei é verdade", "valida se isso é verdade",
+            "isso que eu selecionei é fake", "vê se isso é verdade", "me diz se isso que eu copiei procede", "será que isso é mentira",
+            "pesquisa o que eu selecionei, é verdade?"]:
+    confere(f"verificar.detecta[{_fr}]", ex._pede_verificar(c.Fala(_fr)) is True, _fr)
+for _fr in ["isso é verdade", "pesquisa a verdade sobre o gta 6", "o que é verdade", "pesquisa se é verdade que o gta 6 saiu", "lê o que eu selecionei", "resume o que eu copiei",
+            "pesquisa quanto custa o dólar", "qual é a verdade sobre a vida", "valida o que eu selecionei", "pesquisa na internet o preço do ps5",
+            "pesquisa se esse filme é bom e verdadeiro", "confere se isso aqui está certo", "checa se o texto está correto", "verifica se o arquivo está correto",
+            "procura o texto verdadeiro", "valida o cpf que eu copiei", "soma isso, confere o total"]:
+    confere(f"verificar.nao_detecta[{_fr}]", ex._pede_verificar(c.Fala(_fr)) is False, _fr)
+confere("verificar.handler_vem_antes_do_pesquisa", c.HANDLERS.index(ex._verificar_texto) < c.HANDLERS.index(c._pesquisa))
+
+# fluxo completo pelo despachante, com a frase EXATA do log
+_antes_p = c.marca_privada()
+_rv = rodar("Pesquisa isso que eu selecionei, valida se é verdadeiro ou não.", _ctx_v())
+confere("verificar.frase_do_log_devolve_o_veredito", _rv == "É parcialmente verdadeiro. A Forbes Brasil cita 19 milhões, mas a Rockstar não confirmou.", str(_rv))
+confere("verificar.pesquisa_a_afirmacao_e_nao_a_frase_do_pedido", _buscas_v[0][0].startswith("O GTA 6 já vendeu 19 milhões") and "valida" not in _buscas_v[0][0].lower()
+        and [b_[1] for b_ in _buscas_v[:2]] == [False, True], str(_buscas_v[:2]))
+confere("verificar.texto_e_resposta_ficam_fora_do_log", c.ficou_privado(_antes_p))
+_instr_v, _perg_v = _chamou_llm[-1]
+confere("verificar.pede_veredito_so_com_os_resultados", "SOMENTE os resultados" in _instr_v and "É verdadeiro." in _instr_v and "Não consegui confirmar." in _instr_v and "Hoje é " in _instr_v, _instr_v[:120])
+confere("verificar.manda_a_afirmacao_e_os_resultados", _perg_v.startswith("Afirmação: O GTA 6 já vendeu") and "Sensor Tower" in _perg_v and "Rockstar ainda não divulgou" in _perg_v, _perg_v[:200])
+# copiado em vez de selecionado
+ESTADO["area"] = "A Terra é plana e a NASA esconde isso há décadas."
+_buscas_v.clear(); ex._copiar_selecionado = lambda nome: (_ for _ in ()).throw(AssertionError("não devia copiar a seleção"))
+_rv = rodar("confere se o que eu copiei é fake news", _ctx_v("É falso. Os resultados mostram que a Terra é esférica."))
+confere("verificar.copiado_usa_a_area_de_transferencia", _rv == "É falso. Os resultados mostram que a Terra é esférica." and _buscas_v[0][0].startswith("A Terra é plana"), f"{_rv} {_buscas_v[:1]}")
+ex._copiar_selecionado = lambda nome: _TEXTO_V
+# privacidade: nada sensível, de WhatsApp ou muito curto sai do PC
+for _txt_s in ["Minha senha do banco é 12345 e o pix é este.", "Meu cpf é 123.456.789-09, confere pra mim se está certo aí"]:
+    _buscas_v.clear(); ex._copiar_selecionado = (lambda t_=_txt_s: (lambda nome: t_))()
+    confere(f"verificar.dado_sensivel_nao_sai[{_txt_s[:22]}]", "dado pessoal" in (rodar("valida se o que eu selecionei é verdade", _ctx_v()) or "") and not _buscas_v)
+ex._copiar_selecionado = lambda nome: "ok"
+confere("verificar.texto_curto", "curto demais" in (rodar("valida se o que eu selecionei é verdade", _ctx_v()) or ""))
+ex._copiar_selecionado = lambda nome: None
+confere("verificar.sem_selecao", "Não vi nenhum texto selecionado" in (rodar("valida se o que eu selecionei é verdade", _ctx_v()) or ""))
+ex._copiar_selecionado = lambda nome: (_ for _ in ()).throw(AssertionError("não devia copiar"))
+for _jn in ("whatsapp", "whatsapp.root", "telegram"):
+    ex._janela_da_frente = (lambda n_: (lambda: (0, "Conversa", n_)))(_jn)
+    _buscas_v.clear()
+    confere(f"verificar.janela_de_conversa_nao_e_lida_nem_enviada[{_jn}]", "mandaria o texto" in (rodar("valida se o que eu selecionei é verdade", _ctx_v()) or "") and not _buscas_v)
+for _tit_w in ("(2) WhatsApp - Google Chrome", "WhatsApp", "Telegram Web - Microsoft Edge", "Signal"):
+    ex._janela_da_frente = (lambda tt_: (lambda: (0, tt_, "chrome")))(_tit_w)
+    _buscas_v.clear()
+    confere(f"verificar.whatsapp_web_pelo_titulo[{_tit_w}]", "mandaria o texto" in (rodar("valida se o que eu selecionei é verdade", _ctx_v()) or "") and not _buscas_v)
+confere("verificar.so_manda_ate_500_caracteres", ex.MAX_AFIRMACAO == 500)
+ex._janela_da_frente = lambda: (0, "Doc", "firefox")
+confere("verificar.firefox_nao_e_tocado", "Firefox" in (rodar("valida se o que eu selecionei é verdade", _ctx_v()) or ""))
+ex._janela_da_frente = lambda: (0, "Notícia - Chrome", "chrome")
+ex._copiar_selecionado = lambda nome: _TEXTO_V
+# e-mail e telefone no texto saem da consulta
+_buscas_v.clear()
+ex._copiar_selecionado = lambda nome: "Contato do suporte fulano.silva@exemplo.com.br, telefone (11) 91234-5678, diz que o prazo vence amanhã."
+rodar("valida se o que eu selecionei é verdade", _ctx_v())
+confere("verificar.email_e_telefone_nao_vao_na_consulta", "@" not in _buscas_v[0][0] and "91234" not in _buscas_v[0][0] and "dado removido" in _buscas_v[0][0], _buscas_v[0][0])
+confere("verificar.nem_na_pergunta_ao_modelo", "@" not in _chamou_llm[-1][1] and "91234" not in _chamou_llm[-1][1])
+ex._copiar_selecionado = lambda nome: _TEXTO_V
+# sem resultado / busca quebrada
+c.pesquisar_web = lambda q, noticias=False, n=5: []
+confere("verificar.sem_resultado_diz_que_nao_confirma", "Não achei nada na internet" in (rodar("valida se o que eu selecionei é verdade", _ctx_v()) or ""))
+
+
+def _busca_quebra(q, noticias=False, n=5):
+    raise RuntimeError("sem rede")
+
+
+c.pesquisar_web = _busca_quebra
+confere("verificar.busca_quebrada_nao_levanta", "Não achei nada na internet" in (rodar("valida se o que eu selecionei é verdade", _ctx_v()) or ""))
+c.pesquisar_web = lambda q, noticias=False, n=5: list(_RES_V)
+# IA local lenta ou quebrada: fala o que achou, sem dizer "problema de rede"
+c.PRAZO_RESUMO_PESQUISA = 0.2
+c._PRESOS.clear(); c._EM_CURSO["n"] = 0
+_x_lento = Ctx(); _x_lento.llm = _CtxLento(3.0).llm
+_rl = rodar("valida se o que eu selecionei é verdade", _x_lento) or ""
+confere("verificar.IA_lenta_fala_os_resultados", _rl.startswith("Não consegui julgar com a IA agora, mas achei isto.") and "problema de rede" not in _rl and "19 milhões" in _rl, _rl)
+c._PRESOS.clear()
+_x_erro = Ctx(); _x_erro.llm = _CtxLento(0.0, RuntimeError("modelo caiu")).llm
+confere("verificar.IA_com_erro_fala_os_resultados", (rodar("valida se o que eu selecionei é verdade", _x_erro) or "").startswith("Não consegui julgar com a IA agora"))
+c._PRESOS.clear(); c.PRAZO_RESUMO_PESQUISA = 5.0
+confere("verificar.resposta_vazia_da_IA", "não consegui julgar agora" in (rodar("valida se o que eu selecionei é verdade", _ctx_v("")) or ""))
+_longa = "É falso. " + "Explicação muito longa de propósito. " * 40
+confere("verificar.resposta_longa_e_cortada_para_voz", len(rodar("valida se o que eu selecionei é verdade", _ctx_v(_longa)) or "") <= 485)
+# nuvem (Gemini) julga primeiro; o modelo local nem é chamado (fakes: nenhuma rede)
+_cfg_v, _http_v = rn_._config, rn_._http
+rn_._config = lambda: ("chave-falsa", "gemini-falso")
+_corpos_v: list = []
+rn_._http = lambda url, chave, corpo, prazo: _corpos_v.append(corpo) or {"candidates": [{"content": {"parts": [{"text": "É falso. A Folha desmentiu em 19 de novembro."}]}}]}
+rn_._ESTADO.update(pausado_ate=0.0, ultimo_erro="")
+_chamou_llm.clear()
+confere("verificar.nuvem_julga_primeiro", rodar("valida se o que eu selecionei é verdade", _ctx_v()) == "É falso. A Folha desmentiu em 19 de novembro." and not _chamou_llm)
+_env_v = json.dumps(_corpos_v[-1], ensure_ascii=False)
+confere("verificar.nuvem_recebe_so_afirmacao_e_trechos", "Afirmação: O GTA 6" in _env_v and "google_search" not in _env_v and "chave-falsa" not in _env_v)
+rn_._config, rn_._http = _cfg_v, _http_v
+rn_._ESTADO.update(pausado_ate=0.0, ultimo_erro="")
+# a consulta
+confere("verificar.consulta_so_frases_inteiras_ate_200", len(ex.consulta_da_afirmacao("Primeira frase curta. " + "Segunda frase bem mais longa " * 20)) <= 200
+        and ex.consulta_da_afirmacao("Primeira frase curta. " + "Segunda frase bem mais longa " * 20) == "Primeira frase curta.")
+confere("verificar.consulta_sem_link_e_sem_aspas", ex.consulta_da_afirmacao("“Veja https://x.com/a que o dólar subiu hoje.”") == "Veja que o dólar subiu hoje.", ex.consulta_da_afirmacao("“Veja https://x.com/a que o dólar subiu hoje.”"))
+confere("verificar.consulta_de_uma_frase_gigante_corta_em_palavra", len(ex.consulta_da_afirmacao("palavra " * 100)) <= 200 and not ex.consulta_da_afirmacao("palavra " * 100).endswith("palavr"))
+# o agente/IA conhece o comando
+confere("verificar.catalogo_da_IA_aceita_o_comando", ia.validar(["valida se o que eu selecionei é verdade", "valida se o que eu copiei é verdade"])[0] == ["valida se o que eu selecionei é verdade", "valida se o que eu copiei é verdade"]
+        and "valida se o que eu selecionei é verdade" in ia.CATALOGO)
+ex._copiar_selecionado, ex._janela_da_frente, c.pesquisar_web, c.PRAZO_RESUMO_PESQUISA = _sel_ant, _janela_ant, _pw_v, _prazo_v
+ESTADO["area"] = None
+c.PRIVADO["ate"] = 0.0
+
+# ===================== 30/11: lote programado + correções do dia: instância única, rodada (1 confirmação / parar depois do "não"), notícia no navegador,
+# modelo leve com contexto certo, microfone 10 s, "parai", reabrir no abort (código 3) e o cartão de abertura do Jarvis.exe
+import subprocess as _sp30
+import jarvis_instancia as ji
+import jarvis_abertura as ab
+import glob as _glob30
+import threading as _th30
+_esp30 = lambda s_: _th30.Event().wait(s_)   # (a suíte troca time.sleep por uma função que não espera)
+
+ji.ARQ = tmp / "instancia-teste.json"
+ji.ARQ.unlink(missing_ok=True)
+confere("instancia.arquivo_isolado_nos_testes", str(ji.ARQ).startswith(str(tmp)))
+
+# ---- classificar (função pura)
+_AGORA = 1_000_000.0
+confere("instancia.sem_arquivo_sem_mutex_e_livre", ji.classificar({}, _AGORA, False, False) == "livre")
+confere("instancia.sem_arquivo_com_mutex_e_versao_antiga_so_avisa", ji.classificar({}, _AGORA, False, True) == "saudavel")
+confere("instancia.vivo_com_batimento_recente_e_saudavel", ji.classificar({"pid": 1, "ts": _AGORA - 5}, _AGORA, True, True) == "saudavel")
+confere("instancia.vivo_batimento_de_60s_ainda_saudavel", ji.classificar({"pid": 1, "ts": _AGORA - 60}, _AGORA, True, True) == "saudavel")
+confere("instancia.vivo_sem_batimento_ha_90s_e_travado", ji.classificar({"pid": 1, "ts": _AGORA - 90}, _AGORA, True, True) == "travado")
+confere("instancia.morto_com_mutex_e_travado", ji.classificar({"pid": 1, "ts": _AGORA}, _AGORA, False, True) == "travado")
+confere("instancia.morto_com_cadeia_presa_e_travado", ji.classificar({"pid": 1, "ts": _AGORA, "cadeia": [{"pid": 2}]}, _AGORA, False, False) == "travado")
+confere("instancia.morto_sem_nada_e_livre", ji.classificar({"pid": 1, "ts": _AGORA}, _AGORA, False, False) == "livre")
+
+# ---- processos reais (filhos do próprio teste, sempre por PID)
+_filhos: list = []
+
+
+def _matar_arvore(p_):
+    """O python do venv é um "trampolim" que roda o python de verdade como filho: encerra a árvore inteira (só os filhos DESTE teste, por PID)."""
+    import psutil as _ps30
+    try:
+        raiz_ = _ps30.Process(p_.pid)
+        for f_ in raiz_.children(recursive=True):
+            try:
+                f_.kill()
+            except Exception:  # noqa: BLE001
+                pass
+        raiz_.kill()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        p_.wait(5)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _filho(marca: str = ""):
+    p_ = _sp30.Popen([sys.executable, "-I", "-c", "import time; time.sleep(120)", marca] if marca else [sys.executable, "-I", "-c", "import time; time.sleep(120)"],
+                     creationflags=0x08000000)
+    _filhos.append(p_)
+    _esp30(0.5)
+    return p_
+
+
+try:
+    _meu = os.getpid()
+    _cr = ji.criacao_do_processo(_meu)
+    confere("instancia.processo_vivo_o_proprio", ji.processo_vivo(_meu, _cr) is True)
+    confere("instancia.processo_inexistente_nao_esta_vivo", ji.processo_vivo(2_147_000_000, None) is False and ji.processo_vivo(0, None) is False)
+    confere("instancia.mesmo_pid_com_outra_criacao_nao_vale", ji.processo_vivo(_meu, (_cr or 0) - 5000) is False)
+    # registrar + batimento
+    _bat_ant = ji.BATIMENTO_S
+    ji.BATIMENTO_S = 0.05
+    ji._ESTADO["thread"] = None
+    _reg = ji.registrar()
+    _ts0 = ji.ler()["ts"]
+    _esp30(0.4)
+    _ts1 = ji.ler().get("ts", 0)
+    confere("instancia.registrar_grava_pid_e_criacao", ji.ler()["pid"] == _meu and ji.ler()["criacao"] == _cr and _reg["pid"] == _meu)
+    confere("instancia.batimento_atualiza_o_ts", _ts1 > _ts0, f"{_ts0} {_ts1}")
+    ji.parar_batimento()
+    _esp30(0.2)
+    _t_parado = ji.ler()["ts"]
+    _esp30(0.3)
+    confere("instancia.batimento_para", ji.ler()["ts"] == _t_parado)
+    ji.BATIMENTO_S = _bat_ant
+    ji._ESTADO["thread"] = None
+    # outro Jarvis assumiu: o batimento antigo para de escrever
+    ji.ARQ.write_text(json.dumps({"pid": 4242, "criacao": 1.0, "ts": 5.0, "cadeia": []}), "utf-8")
+    ji.apagar()
+    confere("instancia.apagar_so_apaga_se_for_dele", ji.ARQ.exists() and ji.ler()["pid"] == 4242)
+    ji.ARQ.write_text(json.dumps({"pid": _meu, "ts": 5.0}), "utf-8")
+    ji.apagar()
+    confere("instancia.apagar_o_proprio", not ji.ARQ.exists())
+    ji.ARQ.write_text("{lixo", "utf-8")
+    confere("instancia.arquivo_quebrado_vira_vazio", ji.ler() == {})
+    ji.ARQ.unlink(missing_ok=True)
+
+    # encerrar_dono: só o PID gravado (com a hora de criação certa), só nomes da cadeia, nunca o próprio processo nem os pais
+    _f1 = _filho("jarvis_escuta.py_x")
+    _d1 = {"pid": _f1.pid, "criacao": ji.criacao_do_processo(_f1.pid), "cadeia": []}
+    _n1 = ji.encerrar_dono(_d1, lambda m_: None)
+    _esp30(0.5)
+    confere("instancia.encerra_o_dono_travado_por_pid", _n1 == 1 and _f1.poll() is not None, f"{_n1} {_f1.poll()}")
+    _f2 = _filho("jarvis_escuta.py_y")
+    _d2 = {"pid": _f2.pid, "criacao": (ji.criacao_do_processo(_f2.pid) or 0) - 5000, "cadeia": []}
+    confere("instancia.criacao_diferente_nao_encerra_nada", ji.encerrar_dono(_d2, lambda m_: None) == 0 and _f2.poll() is None)
+    _f3 = _filho("outro_programa")   # processo da cadeia que NÃO fala de jarvis: fica
+    _f4 = _filho("jarvis_escuta.py_z")
+    _d3 = {"pid": 2_147_000_000, "criacao": None, "cadeia": [{"pid": _f3.pid, "criacao": ji.criacao_do_processo(_f3.pid), "nome": "python.exe"},
+                                                            {"pid": _f4.pid, "criacao": ji.criacao_do_processo(_f4.pid), "nome": "python.exe"}]}
+    _n3 = ji.encerrar_dono(_d3, lambda m_: None)
+    _esp30(0.5)
+    confere("instancia.cadeia_so_encerra_o_que_fala_de_jarvis", _n3 == 1 and _f4.poll() is not None and _f3.poll() is None, f"{_n3} {_f3.poll()} {_f4.poll()}")
+    _d4 = {"pid": _meu, "criacao": _cr, "cadeia": [{"pid": os.getppid(), "criacao": ji.criacao_do_processo(os.getppid()), "nome": "python.exe"}]}
+    confere("instancia.nunca_encerra_o_proprio_processo_nem_os_pais", ji.encerrar_dono(_d4, lambda m_: None) == 0)
+    # limpar_orfaos: dono morto + cadeia presa = encerra a cadeia e apaga o arquivo; dono vivo = não mexe
+    _f5 = _filho("jarvis_escuta.py_orfao")
+    ji.ARQ.write_text(json.dumps({"pid": 2_147_000_000, "criacao": None, "ts": 1.0, "cadeia": [{"pid": _f5.pid, "criacao": ji.criacao_do_processo(_f5.pid), "nome": "python.exe"}]}), "utf-8")
+    _no = ji.limpar_orfaos(lambda m_: None)
+    _esp30(0.5)
+    confere("instancia.limpar_orfaos_encerra_a_cadeia_presa_e_apaga_o_arquivo", _no == 1 and _f5.poll() is not None and not ji.ARQ.exists(), f"{_no} {_f5.poll()} {ji.ARQ.exists()}")
+    _f6 = _filho("jarvis_escuta.py_vivo")
+    ji.ARQ.write_text(json.dumps({"pid": _f6.pid, "criacao": ji.criacao_do_processo(_f6.pid), "ts": time.time(), "cadeia": []}), "utf-8")
+    confere("instancia.limpar_orfaos_nao_mexe_em_dono_vivo", ji.limpar_orfaos(lambda m_: None) == 0 and _f6.poll() is None and ji.ARQ.exists())
+    # resolver: saudável só avisa; travado encerra e assume
+    _sit_ant, _enc_ant, _esp_ant = ji.situacao, ji.encerrar_dono, ji.esperar_mutex_livre
+    _chamadas_r: list = []
+    ji.situacao = lambda agora=time.time: ("saudavel", {"pid": 7, "inicio": 1.0})
+    ji.encerrar_dono = lambda d, log=print: _chamadas_r.append("encerrou") or 1
+    ji.esperar_mutex_livre = lambda *a, **k: True
+    confere("instancia.resolver_saudavel_so_avisa", ji.resolver(lambda m_: None)[0] == "avisou" and not _chamadas_r)
+    ji.situacao = lambda agora=time.time: ("travado", {"pid": 7})
+    confere("instancia.resolver_travado_encerra_e_assume", ji.resolver(lambda m_: None)[0] == "assumiu" and _chamadas_r == ["encerrou"])
+    ji.situacao = lambda agora=time.time: ("livre", {})
+    confere("instancia.resolver_livre_assume", ji.resolver(lambda m_: None)[0] == "assumiu")
+    ji.situacao, ji.encerrar_dono, ji.esperar_mutex_livre = _sit_ant, _enc_ant, _esp_ant
+    # situacao real: batimento velho com o processo vivo é conferido de novo (acordou do sono) antes de chamar de travado
+    _f7 = _filho("jarvis_escuta.py_sono")
+    _vel = {"pid": _f7.pid, "criacao": ji.criacao_do_processo(_f7.pid), "ts": time.time() - 500, "inicio": time.time() - 900, "cadeia": []}
+    ji.ARQ.write_text(json.dumps(_vel), "utf-8")
+    _seq = {"n": 0}
+
+    def _dormir_acorda(s_):
+        _seq["n"] += 1
+        if _seq["n"] == 2:   # no 2º segundo o batimento voltou
+            ji.ARQ.write_text(json.dumps(dict(_vel, ts=time.time())), "utf-8")
+    _sit1, _d1x = ji.situacao(mutex=lambda: True, dormir=_dormir_acorda, espera=6)
+    confere("instancia.batimento_que_volta_depois_do_sono_nao_e_travamento", _sit1 == "saudavel" and _seq["n"] == 2, f"{_sit1} {_seq}")
+    ji.ARQ.write_text(json.dumps(_vel), "utf-8")
+    _sit2, _ = ji.situacao(mutex=lambda: True, dormir=lambda s_: _esp30(0.01), espera=0.2)
+    confere("instancia.batimento_que_nao_volta_e_travado", _sit2 == "travado", _sit2)
+    ji.ARQ.unlink(missing_ok=True)
+    _sit3, _ = ji.situacao(mutex=lambda: False)
+    confere("instancia.situacao_sem_nada_e_livre", _sit3 == "livre")
+    confere("instancia.descricao_do_dono", "PID 7" in ji.descricao({"pid": 7, "inicio": time.time()}) and ji.descricao({"pid": 9}) == "PID 9")
+    confere("instancia.esperar_mutex_livre_sai_quando_some", ji.esperar_mutex_livre(1.0, existe=lambda: False, dormir=lambda s_: None) is True
+            and ji.esperar_mutex_livre(0.3, existe=lambda: True, dormir=lambda s_: _esp30(0.05)) is False)
+
+    # instancia_unica real (nome só do teste): o mutex de um Jarvis que morreu NÃO fica preso pelo handle da tentativa
+    _nome_mx = "Global" + chr(92) + "JarvisTesteInstancia_" + uuid_.uuid4().hex
+    _cod_mx = ("import ctypes,time,sys\nk=ctypes.windll.kernel32\nk.CreateMutexW.restype=ctypes.c_void_p\nh=k.CreateMutexW(None,False,sys.argv[1])\n"
+               "print('ok',flush=True)\ntime.sleep(120)\n")
+    _mx = _sp30.Popen([sys.executable, "-I", "-c", _cod_mx, _nome_mx], stdout=_sp30.PIPE, creationflags=0x08000000)
+    _filhos.append(_mx)
+    _mx.stdout.readline()
+    confere("instancia.mutex_ocupado_devolve_false", je.instancia_unica(_nome_mx) is False)
+    _matar_arvore(_mx)
+    confere("instancia.depois_que_o_antigo_morre_o_mutex_some_e_a_tentativa_nao_o_segura", je.instancia_unica(_nome_mx) is True)
+finally:
+    for _p in _filhos:
+        _matar_arvore(_p)
+    ji.ARQ.unlink(missing_ok=True)
+
+_f_main = _insp.getsource(je.main)
+confere("instancia.escuta_limpa_orfaos_resolve_e_registra", "jarvis_instancia.limpar_orfaos(info)" in _f_main and "jarvis_instancia.resolver(info)" in _f_main
+        and "jarvis_instancia.registrar()" in _f_main and "Não abro outro" in _f_main and "encerrei e assumi" in _f_main)
+confere("instancia.instalador_copia_o_modulo", "jarvis_instancia.py" in (Path(__file__).resolve().parent / "instalar-hey-jarvis.ps1").read_text("utf-8-sig"))
+
+# ---- reabrir quando o Whisper aborta (Fatal Python error: Aborted = código 3)
+_n, _re, _lg = _rodar_cmd([3, 0])
+confere("reabrir.abort_codigo_3_reabre", (_n, _re) == (2, 1), f"{_n} {_re} {_lg[-200:]}")
+_n, _re, _lg = _rodar_cmd([3] * 8)
+confere("reabrir.abort_repetido_para_em_3_tentativas", (_n, _re) == (4, 3), f"{_n} {_re}")
+_n, _re, _lg = _rodar_cmd([1])
+confere("reabrir.codigo_1_nao_reabre", (_n, _re) == (1, 0), f"{_n} {_re}")
+
+# ---- rodada: UMA confirmação por pedido; depois de um "não" nada mais é tentado
+import jarvis_hud as _hud30
+_jogo_ant30 = _hud30.jogo_aberto
+_hud30.jogo_aberto = lambda: "Rainbow Six"
+
+
+class _CtxResp(Ctx):
+    def __init__(self, resposta):
+        super().__init__()
+        self.ouvir = lambda: resposta   # (atributo de instância: um método da classe seria ignorado)
+
+
+c.RODADA.update(ativa=False, id=0, confirmacoes=0, negadas=0, guarda_jogo=None, falhas=0)
+_x = _CtxResp("não")
+confere("rodada.sem_rodada_ativa_pergunta_toda_vez_como_antes", (c.guarda_jogo(_x, "abrir o navegador"), c.guarda_jogo(_x, "abrir o navegador")) == (False, False)
+        and sum("Quer mesmo" in f_ for f_ in _x.falado) == 2)
+c.nova_rodada()
+_x = _CtxResp("não")
+_r1 = c.guarda_jogo(_x, "abrir o navegador")
+_r2 = c.guarda_jogo(_x, "fechar o spotify")
+_r3 = c.guarda_jogo(_x, "abrir o brave")
+confere("rodada.nao_na_1a_vale_para_a_rodada_toda_sem_perguntar_de_novo", (_r1, _r2, _r3) == (False, False, False) and sum("Quer mesmo" in f_ for f_ in _x.falado) == 1, str(_x.falado))
+confere("rodada.negada_e_contada", c.RODADA["negadas"] == 1 and c.RODADA["confirmacoes"] == 1)
+c.nova_rodada()
+_x = _CtxResp("sim")
+confere("rodada.sim_tambem_vale_para_a_rodada_toda", (c.guarda_jogo(_x, "abrir o navegador"), c.guarda_jogo(_x, "abrir o youtube")) == (True, True)
+        and sum("Quer mesmo" in f_ for f_ in _x.falado) == 1 and c.RODADA["negadas"] == 0)
+c.nova_rodada()
+_x = _CtxResp("")   # não respondeu / não entendi
+confere("rodada.silencio_conta_como_nao", c.guarda_jogo(_x, "abrir o navegador") is False and c.RODADA["negadas"] == 1)
+_id_antes = c.RODADA["id"]
+confere("rodada.nova_fala_zera_tudo", c.nova_rodada() == _id_antes + 1 and c.RODADA["negadas"] == 0 and c.RODADA["guarda_jogo"] is None and c.RODADA["falhas"] == 0)
+_x = _CtxResp("sim")
+confere("rodada.sem_jogo_aberto_nunca_pergunta", (setattr(_hud30, "jogo_aberto", lambda: None), c.guarda_jogo(_x, "abrir o navegador"))[1] is True and not _x.falado)
+_hud30.jogo_aberto = lambda: "Modo jogo"
+c.nova_rodada(); _x = _CtxResp("não")
+confere("rodada.modo_jogo_tambem_pergunta_uma_vez", (c.guarda_jogo(_x, "abrir o chrome"), c.guarda_jogo(_x, "abrir o edge")) == (False, False) and sum("Quer mesmo" in f_ for f_ in _x.falado) == 1)
+
+# agente: depois de um "não" ou de 2 falhas, não tenta mais nada
+_tentados30: list = []
+_avisos30: list = []
+c.nova_rodada()
+c.RODADA["negadas"] = 1
+_r = ag.executar_comando("abre o chrome", Ctx(), lambda x_: _tentados30.append(x_) or "Abrindo.", _avisos30.append, "abre o chrome")
+confere("rodada.agente_depois_do_nao_nao_tenta_nada", _r.startswith("NAO_EXECUTADO: O Gian não confirmou") and not _tentados30 and any("não aprovou" in a_ for a_ in _avisos30), _r)
+c.nova_rodada()
+_ret = [ag.executar_comando(cm_, Ctx(), lambda x_: _tentados30.append(x_) or "Ok, não abri.", _avisos30.append, cm_) for cm_ in ("abre o chrome", "abre o brave", "abre o edge")]
+confere("rodada.agente_2_falhas_e_para", _ret[0].startswith("NAO_EXECUTADO: Ok") and _ret[1].startswith("NAO_EXECUTADO: Ok") and "Já falharam duas tentativas" in _ret[2]
+        and _tentados30 == ["abre o chrome", "abre o brave"], f"{_ret} {_tentados30}")
+confere("rodada.agente_conta_falhas", c.RODADA["falhas"] == 2)
+c.nova_rodada(); _tentados30.clear()
+for cm_ in ("abre o chrome", "abre o brave", "abre o edge"):
+    ag.executar_comando(cm_, Ctx(), lambda x_: _tentados30.append(x_) or "Abrindo X.", _avisos30.append, cm_)
+confere("rodada.sucesso_nao_conta_como_falha", c.RODADA["falhas"] == 0 and len(_tentados30) == 3)
+# Agente.perguntar: 2 falhas sem o Gian negar -> "Pode repetir?"
+ag_exec30 = lambda cmd_: ag.executar_comando(cmd_, Ctx(), lambda x_: "Ok, não abri.", lambda m_: None, cmd_)   # noqa: E731
+
+
+def _tenta_tudo(cmds_):
+    async def f(p, t):
+        for cm_ in cmds_:
+            await p.pedir(lambda cm2_=cm_: ag_exec30(cm2_), ag.NOME_EXECUTAR)
+        return _Res("Feito, senhor.", [ag.NOME_EXECUTAR] * len(cmds_))
+    return f
+
+
+c.nova_rodada()
+_a30, _bx30 = _agente([_tenta_tudo(["abre o chrome", "abre o brave", "abre o edge"])] * 3)
+_t30 = _a30.perguntar("vai por baile procurar love neko")
+confere("rodada.agente_pede_para_repetir_depois_de_2_falhas", _t30.texto == "Não entendi bem o pedido. Pode repetir?", _t30.texto)
+c.nova_rodada(); c.RODADA["negadas"] = 1
+_a30, _bx30 = _agente([_tenta_tudo(["abre o chrome", "abre o brave", "abre o edge"])] * 3)
+_t30b = _a30.perguntar("vai por baile procurar love neko")
+confere("rodada.se_o_gian_negou_nao_diz_nao_entendi", _t30b.texto != "Não entendi bem o pedido. Pode repetir?", _t30b.texto)
+confere("rodada.prompt_limita_tentativas", "No máximo 2 tentativas de comando por pedido" in ag.PROMPT_SISTEMA and ag.MAX_FALHAS_POR_PEDIDO == 2
+        and ag.montar_config(ambiente={})["agents"]["defaults"]["maxToolIterations"] == 5 if "agents" in ag.montar_config(ambiente={}) else True)
+confere("rodada.escuta_inicia_rodada_por_fala_e_pelo_celular", _f_main.count("cmds.nova_rodada()") >= 1 and "cmds.nova_rodada()" in _insp.getsource(je))
+c.RODADA.update(ativa=False, id=0, confirmacoes=0, negadas=0, guarda_jogo=None, falhas=0)
+_hud30.jogo_aberto = _jogo_ant30
+
+# ---- "abre a notícia do X no Chrome" abre no navegador; resumo continua só falado
+_abertos30: list = []
+_nav_ant = ex._abrir_no_navegador
+ex._abrir_no_navegador = lambda url, navegador="": _abertos30.append((url, navegador))
+for fr_, nav_, assunto_ in [("Abre a notícia do Sombra do Ratinho no Chrome.", "chrome", "Sombra do Ratinho"), ("abre a notícia sobre o dólar no Edge", "msedge", "o dólar"),
+                            ("mostra a notícia do Corinthians no navegador", "", "Corinthians"), ("traz a última notícia sobre a Nvidia", "", "a Nvidia"),
+                            ("abre a notícia do Jensen Huang pelo Brave", "brave", "Jensen Huang")]:
+    _abertos30.clear()
+    _rn = rodar(fr_)
+    confere(f"noticia.abre_no_navegador[{fr_}]", _rn == f"Abrindo as notícias sobre {assunto_}." and len(_abertos30) == 1 and _abertos30[0][1] == nav_
+            and "tbm=nws" in _abertos30[0][0] and "google.com/search" in _abertos30[0][0], f"{_rn!r} {_abertos30}")
+confere("noticia.assunto_vai_na_url_com_maiusculas", "Sombra+do+Ratinho" in (_abertos30 and "" or (rodar("Abre a notícia do Sombra do Ratinho no Chrome."), _abertos30[-1][0])[1]))
+_abertos30.clear()
+confere("noticia.sem_assunto_abre_o_google_noticias", rodar("abre as notícias") == "Abrindo as notícias." and _abertos30[0][0].startswith("https://news.google.com/"), str(_abertos30))
+_abertos30.clear()
+confere("noticia.reportagem_no_singular_tambem", rodar("abre a reportagem sobre o gás no Chrome") == "Abrindo as notícias sobre o gás." and len(_abertos30) == 1, str(_abertos30))
+for fr_ in ["resume a notícia do Sombra do Ratinho", "abre a notícia do Sombra do Ratinho e resume", "lê a notícia do dólar", "qual a notícia de hoje", "abre o chrome"]:
+    _abertos30.clear()
+    confere(f"noticia.nao_abre_quando_pede_resumo_ou_nao_e_notícia[{fr_}]", ex._abrir_noticia(c.Fala(fr_), Ctx()) is None and not _abertos30, fr_)
+_hud30.jogo_aberto = lambda: "Rainbow Six"
+c.nova_rodada(); _abertos30.clear()
+_xn = _CtxResp("não")
+confere("noticia.com_jogo_aberto_pergunta_uma_vez_e_respeita_o_nao", ex._abrir_noticia(c.Fala("abre a notícia do dólar no chrome"), _xn) == "Ok, não abri." and not _abertos30)
+_hud30.jogo_aberto = _jogo_ant30
+c.RODADA.update(ativa=False, id=0, confirmacoes=0, negadas=0, guarda_jogo=None, falhas=0)
+ex._abrir_no_navegador = _nav_ant
+confere("noticia.handler_antes_do_pc_e_da_pesquisa_automatica", c.HANDLERS.index(ex._abrir_noticia) < c.HANDLERS.index(c._pc) < c.HANDLERS.index(c._pesquisa_automatica))
+confere("noticia.catalogo_da_IA_conhece", "abre a notícia sobre <assunto> no navegador" in ia.CATALOGO and ia.validar(["abre a notícia sobre o dólar no navegador"])[0])
+_cap = []
+_popen_ant = _sp30.Popen
+_sp30.Popen = lambda args, **kw: _cap.append(args)
+ex._abrir_no_navegador("https://x.com/a?q=1", "chrome")
+_sp30.Popen = _popen_ant
+confere("noticia.navegador_nomeado_usa_start_sem_janela_de_console", _cap and _cap[0][:4] == ["cmd.exe", "/c", "start", ""] and _cap[0][4:] == ["chrome", "https://x.com/a?q=1"], str(_cap))
+
+# ---- modelo leve com contexto certo (jogo aberto: o 2B estourava os 4096 do Ollama)
+confere("leve.config_usa_o_alias_quando_informado", ag.montar_config(ambiente={}, modelo_leve="qwen3.5-2b-jarvis")["modelPresets"]["leve"]["model"] == "qwen3.5-2b-jarvis")
+confere("leve.config_padrao_continua_2b", ag.montar_config(ambiente={})["modelPresets"]["leve"]["model"] == "qwen3.5:2b")
+_f_ag = _insp.getsource(ag)
+confere("leve.iniciar_cria_o_alias_do_leve_com_o_mesmo_contexto", "garantir_modelo_ollama(MODELO_LEVE, num_ctx_do_openjarvis(), self.log)" in _f_ag and "modelo_leve=leve" in _f_ag)
+_http_ant30 = ag._http_json
+_criados30: list = []
+ag._http_json = lambda metodo, caminho, corpo=None, timeout=30: (_criados30.append((caminho, corpo)) or {}) if caminho == "/api/create" else (_ for _ in ()).throw(OSError("não existe"))
+confere("leve.alias_e_criado_com_o_contexto", ag.garantir_modelo_ollama("qwen3.5:2b", 16384, lambda m_: None) == "qwen3.5-2b-jarvis"
+        and _criados30 and _criados30[0][1]["parameters"] == {"num_ctx": 16384} and _criados30[0][1]["from"] == "qwen3.5:2b")
+ag._http_json = _http_ant30
+confere("leve.contexto_declarado_cabe_no_prompt_fixo", len(ag.PROMPT_SISTEMA) + len(ag.PERFIL_USUARIO) + len(ag.DESC_EXECUTAR) < 4 * 4096)
+
+# ---- microfone sem áudio: 10 s (era 30 s)
+_f_esc = _insp.getsource(je.esperar_hey_jarvis)
+confere("mic.detector_10s", "fila.get(timeout=5)" in _f_esc and "parados >= 2" in _f_esc and "sem áudio por 10 s" in _f_esc)
+_f_esp = _insp.getsource(ch.esperar)
+confere("mic.voz_10s", "fila.get(timeout=5)" in _f_esp and "parados >= 2" in _f_esp and "sem áudio por 10 s" in _f_esp)
+
+# ---- "Jarvis, parai!" cala como "parar"
+c.FALA_RECENTE["fim"] = time.time()
+for fr_ in ["parai", "Jarvis, parai!", "para aí", "pare aí", "para ai jarvis"]:
+    EV.clear()
+    confere(f"calar.parai[{fr_}]", rodar(fr_) == "" and not EV, f"{fr_} {EV}")
+c.FALA_RECENTE["fim"] = 0.0
+
+# ---- cartão de abertura (só lógica e imagem em memória: NENHUMA janela é aberta)
+_log_ex = ["===== 2026-11-30 08:11:45 Jarvis iniciado =====", "Carregando o OpenJarvis (modelo, voz e ouvido)...", "STT pronto: large-v3 (cuda, int8_float16) em 8.3s.",
+           "Voz Kokoro ONNX pronta em 1.4s (voz mix_bruno, velocidade 1.0).", "Pronto! Diga \"Jarvis\" (ou \"Jarvis, abre o chrome\" de uma vez).", "Agente: pronto em 13.0s | modelo x"]
+_desde = time.mktime((2026, 11, 30, 8, 11, 40, 0, 0, -1))
+_e0 = ab.passos_do_log([], _desde)
+confere("abertura.sem_log_nada_aconteceu", not _e0["iniciou"] and ab.concluidos(_e0) == 0 and ab.alvo_do_progresso(_e0) == 0.0)
+_e1 = ab.passos_do_log(_log_ex[:2], _desde)
+confere("abertura.partida_encontrada", _e1["iniciou"] and ab.concluidos(_e1) == 1 and not _e1["ouvido"])
+_e2 = ab.passos_do_log(_log_ex[:3], _desde)
+confere("abertura.ouvido_pronto", _e2["ouvido"] and ab.concluidos(_e2) == 2)
+_e3 = ab.passos_do_log(_log_ex[:4], _desde)
+confere("abertura.voz_pronta", _e3["voz"] and ab.concluidos(_e3) == 3)
+_e4 = ab.passos_do_log(_log_ex, _desde)
+confere("abertura.pronto_e_agente", _e4["pronto"] and _e4["agente"] and ab.concluidos(_e4) == 4 and ab.alvo_do_progresso(_e4) == 1.0)
+confere("abertura.progresso_so_cresce_com_os_passos", [ab.alvo_do_progresso(e_) for e_ in (_e0, _e1, _e2, _e3, _e4)] == sorted(ab.alvo_do_progresso(e_) for e_ in (_e0, _e1, _e2, _e3, _e4)))
+confere("abertura.partida_antiga_e_ignorada", not ab.passos_do_log(_log_ex, time.mktime((2026, 11, 30, 9, 0, 0, 0, 0, -1)))["iniciou"])
+confere("abertura.usa_a_ultima_partida_depois_do_clique", ab.passos_do_log(["===== 2026-11-30 07:00:00 Jarvis iniciado =====", "Pronto! Diga \"Jarvis\""] + _log_ex[:2], _desde)["pronto"] is False)
+confere("abertura.erro_ao_iniciar", ab.passos_do_log(_log_ex[:1] + ["ERRO ao iniciar: sem microfone"], _desde)["erro"].startswith("ERRO ao iniciar"))
+confere("abertura.ja_aberto_no_log", ab.passos_do_log(_log_ex[:1] + ["O Jarvis já está aberto (veja o ícone)."], _desde)["ja_aberto"])
+confere("abertura.mensagens_por_estado", ab.mensagem(_e4, "abrindo", 10)[0] == "pronto" and ab.mensagem({"erro": "x"}, "abrindo", 10)[0] == "erro"
+        and ab.mensagem(_e1, "travado", 3)[0] == "travado" and ab.mensagem(_e3, "travado", 3)[0] == "abrindo" and ab.mensagem(_e1, "abrindo", ab.MAX_ESPERA_S + 5)[1].startswith("Está demorando"))
+confere("abertura.botoes_no_cartao_ja_aberto", ab.botao_em(100, 200) == "entendi" and ab.botao_em(300, 200) == "reiniciar" and ab.botao_em(300, 100) == ""
+        and ab.botao_em(200, 400, 2.0) == "entendi" and ab.botao_em(600, 400, 2.0) == "reiniciar")
+_log_arq = tmp / "log-abertura.txt"
+_log_arq.write_text("\n".join(_log_ex), "utf-8")
+confere("abertura.ler_log_le_o_fim_do_arquivo", ab.passos_do_log(ab.ler_log(_log_arq), _desde)["pronto"] and ab.ler_log(tmp / "nao-existe.txt") == [])
+# imagem em memória (precisa do Pillow; o do cache do uv serve para os testes: o Jarvis de verdade usa o do "--with pillow")
+import importlib.util as _iu30
+if _iu30.find_spec("PIL") is None:
+    for _d30 in _glob30.glob(str(Path.home() / "AppData" / "Local" / "uv" / "cache" / "archive-v0" / "*" / "Lib" / "site-packages")):
+        if _glob30.glob(_d30 + r"\PIL\_imaging.cp311*"):
+            sys.path.append(_d30)
+            break
+_tem_pil = _iu30.find_spec("PIL") is not None
+confere("abertura.pillow_disponivel_para_os_testes", _tem_pil)
+if _tem_pil:
+    for modo_ in ("abrindo", "pronto", "erro", "aberto", "travado"):
+        im_ = ab.renderizar({"modo": modo_, "prog": 0.5, "msg": "Teste", "dica": "dica", "passos": 2, "versao": "9.9.9"}, 1.0)
+        confere(f"abertura.render_{modo_}", im_.size == (ab.W, ab.H) and im_.mode == "RGB" and len(set(im_.resize((20, 10)).getdata())) > 3 and im_.getpixel((0, 0)) == (1, 1, 1))
+    _im2 = ab.renderizar({"modo": "abrindo", "prog": 0.5, "msg": "x", "dica": "y", "passos": 1, "versao": "1"}, 0.0, 1.5)
+    confere("abertura.render_respeita_a_escala_do_monitor", _im2.size == (round(ab.W * 1.5), round(ab.H * 1.5)))
+    _a_ = ab.renderizar({"modo": "abrindo", "prog": 0.2, "msg": "x", "dica": "y", "passos": 1, "versao": "1"}, 0.0)
+    _b_ = ab.renderizar({"modo": "abrindo", "prog": 0.2, "msg": "x", "dica": "y", "passos": 1, "versao": "1"}, 0.4)
+    confere("abertura.anel_anima_com_o_tempo", _a_.tobytes() != _b_.tobytes())
+    _pb_ = ab.renderizar({"modo": "abrindo", "prog": 0.9, "msg": "x" * 300, "dica": "y" * 300, "passos": 1, "versao": "1"}, 0.0)
+    confere("abertura.texto_enorme_nao_estoura", _pb_.size == (ab.W, ab.H))
+_f_ab = (Path(__file__).resolve().parent / "jarvis_abertura.py").read_text("utf-8")
+confere("abertura.janela_so_no_mostrar_e_sem_borda_topmost", "overrideredirect(True)" in _f_ab and "-topmost" in _f_ab and "def _janela" in _f_ab and _f_ab.count("tk.Tk()") == 1)
+
+# ---- launcher: decisão, jogo/tela cheia, cartões com a caixa antiga de reserva
+confere("launcher.decidir", [lan.decidir("saudavel", False), lan.decidir("saudavel", True), lan.decidir("travado", False), lan.decidir("travado", True), lan.decidir("livre", False)]
+        == ["cartao_ja_aberto", "ja_aberto_silencioso", "reabrir_travado", "reabrir_travado", "abrir"])
+confere("launcher.versao_1_1_0_ou_maior", tuple(int(x_) for x_ in lan.APP_VERSAO.split(".")) >= (1, 1, 0), lan.APP_VERSAO)
+confere("launcher.jogos_fixos_e_ensinados", {"helldivers2", "rainbowsix", "cyberpunk2077"} <= lan.jogos_conhecidos())
+_dados_ant = lan.pasta_dados
+lan.pasta_dados = lambda: tmp / "dados-launcher"
+(tmp / "dados-launcher").mkdir(exist_ok=True)
+(tmp / "dados-launcher" / "jarvis-jogos.json").write_text(json.dumps({"totk": "Zelda"}), "utf-8")
+confere("launcher.jogo_ensinado_conta", "totk" in lan.jogos_conhecidos())
+confere("launcher.modo_jogo_desligado", lan._modo_jogo_ligado() is False)
+(tmp / "dados-launcher" / "jarvis-modo-jogo.json").write_text('{"ligado": true}', "utf-8")
+confere("launcher.modo_jogo_ligado_recente_conta", lan._modo_jogo_ligado() is True)
+os.utime(tmp / "dados-launcher" / "jarvis-modo-jogo.json", (time.time() - 7 * 3600, time.time() - 7 * 3600))
+confere("launcher.modo_jogo_velho_nao_conta", lan._modo_jogo_ligado() is False)
+lan.pasta_dados = _dados_ant
+_nomes_ant = lan._nomes_de_processos
+lan._nomes_de_processos = lambda: {"explorer", "rainbowsix"}
+lan._tela_cheia_ou_ocupada = lambda: False
+confere("launcher.jogo_aberto_detectado_pelo_processo", lan.jogo_ou_tela_cheia() is True)
+lan._nomes_de_processos = lambda: {"explorer", "chrome"}
+lan.pasta_dados = lambda: tmp / "dados-vazio"
+confere("launcher.sem_jogo_nem_tela_cheia", lan.jogo_ou_tela_cheia() is False)
+lan._tela_cheia_ou_ocupada = lambda: True
+confere("launcher.tela_cheia_conta", lan.jogo_ou_tela_cheia() is True)
+lan._nomes_de_processos, lan.pasta_dados = _nomes_ant, _dados_ant
+# main com os cartões trocados por falsos (NENHUMA janela)
+importlib.reload(lan)
+_av30: list = []
+_cart30: list = []
+_ini30: list = []
+lan.aviso = lambda texto, titulo="", segundos=8: _av30.append(texto)
+lan.iniciar = lambda vbs: _ini30.append(vbs)
+lan.mostrar_ja_aberto = lambda d: _cart30.append("ja_aberto") or "ok"
+lan.mostrar_abertura = lambda desde, modo="abrindo": _cart30.append("abrindo:" + modo)
+lan.avisar_silencioso = lambda: _cart30.append("silencio")
+lan.encerrar_anterior = lambda d: _cart30.append("encerrou")
+lan.pasta_bin = lambda: fake_local / "OpenJarvis" / "bin"
+(fake_local / "OpenJarvis" / "bin" / "jarvis-escuta-oculto.vbs").write_text("x", "utf-8")
+lan._instancia = lambda: ji
+ji.ARQ = tmp / "instancia-launcher.json"
+ji.ARQ.unlink(missing_ok=True)
+
+
+def _cenario(mutex, jogo, dono=None, cartao_resp="ok"):
+    _av30.clear(); _cart30.clear(); _ini30.clear()
+    lan.ja_aberto = lambda nome=lan.MUTEX_JARVIS: mutex
+    lan.jogo_ou_tela_cheia = lambda: jogo
+    lan.mostrar_ja_aberto = lambda d: _cart30.append("ja_aberto") or cartao_resp
+    if dono is None:
+        ji.ARQ.unlink(missing_ok=True)
+    else:
+        ji.ARQ.write_text(json.dumps(dono), "utf-8")
+    rc_ = lan.main()
+    return rc_
+
+
+_filho_vivo = _filho("jarvis_escuta.py_launcher")
+_dono_vivo = {"pid": _filho_vivo.pid, "criacao": ji.criacao_do_processo(_filho_vivo.pid), "ts": time.time(), "inicio": time.time() - 60, "cadeia": []}
+try:
+    rc_ = _cenario(True, False, _dono_vivo)
+    confere("launcher.saudavel_mostra_o_cartao_e_nao_abre_outro", rc_ == 0 and _cart30 == ["ja_aberto"] and not _ini30 and not _av30, f"{rc_} {_cart30} {_ini30} {_av30}")
+    rc_ = _cenario(True, False, _dono_vivo, cartao_resp="reiniciar")
+    confere("launcher.reiniciar_encerra_o_antigo_e_abre", rc_ == 0 and _cart30 == ["ja_aberto", "encerrou", "abrindo:travado"] and len(_ini30) == 1, f"{rc_} {_cart30} {_ini30}")
+    rc_ = _cenario(True, True, _dono_vivo)
+    confere("launcher.saudavel_com_jogo_so_faz_um_som", rc_ == 0 and _cart30 == ["silencio"] and not _ini30, f"{_cart30}")
+    _dono_morto = dict(_dono_vivo, pid=2_147_000_000, criacao=None)
+    rc_ = _cenario(True, False, _dono_morto)
+    confere("launcher.travado_reabre_sozinho_e_avisa_no_cartao", rc_ == 0 and _cart30 == ["encerrou", "abrindo:travado"] and len(_ini30) == 1, f"{_cart30}")
+    rc_ = _cenario(False, False, None)
+    confere("launcher.livre_abre_com_o_cartao", rc_ == 0 and _cart30 == ["abrindo:abrindo"] and len(_ini30) == 1 and not _av30, f"{_cart30} {_av30}")
+    rc_ = _cenario(False, True, None)
+    confere("launcher.livre_com_jogo_abre_em_silencio_sem_janela", rc_ == 0 and _cart30 == ["silencio"] and len(_ini30) == 1, f"{_cart30}")
+    (fake_local / "OpenJarvis" / "bin" / "jarvis-escuta-oculto.vbs").unlink()
+    rc_ = _cenario(False, False, None)
+    confere("launcher.nao_instalado_usa_a_caixa_de_aviso", rc_ == 1 and _av30 == [lan.MSG_NAO_INSTALADO] and not _ini30 and not _cart30, f"{_av30}")
+    (fake_local / "OpenJarvis" / "bin" / "jarvis-escuta-oculto.vbs").write_text("x", "utf-8")
+    lan.iniciar = lambda vbs: (_ for _ in ()).throw(OSError("acesso negado"))
+    rc_ = _cenario(False, False, None)
+    confere("launcher.erro_ao_iniciar_avisa", rc_ == 1 and len(_av30) == 1 and "acesso negado" in _av30[0] and not _cart30, f"{_av30}")
+finally:
+    _matar_arvore(_filho_vivo)
+    ji.ARQ.unlink(missing_ok=True)
+# reserva: cartão que falha cai na caixa de aviso antiga
+importlib.reload(lan)
+_av30.clear()
+lan.aviso = lambda texto, titulo="", segundos=8: _av30.append(texto)
+_ab_ant = ab.mostrar_ja_aberto, ab.mostrar_abertura
+ab.mostrar_ja_aberto = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("sem tkinter"))
+ab.mostrar_abertura = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("sem tkinter"))
+lan.pasta_dados = lambda: tmp / "dados-vazio"
+confere("launcher.cartao_com_falha_cai_na_caixa_antiga", lan.mostrar_ja_aberto({}) == "ok" and lan.mostrar_abertura(time.time()) is None and _av30 == [lan.MSG_JA_ABERTO, lan.MSG_ABRINDO], str(_av30))
+ab.mostrar_ja_aberto, ab.mostrar_abertura = _ab_ant
+_f_lan = (Path(__file__).resolve().parent / "jarvis_launcher.py").read_text("utf-8")
+confere("launcher.gerador_inclui_pillow_e_os_modulos", "--with pillow" in (Path(__file__).resolve().parent / "gerar_exe_launcher.ps1").read_text("utf-8") and "jarvis_abertura" in _f_lan and "jarvis_instancia" in _f_lan)
+c.RODADA.update(ativa=False, id=0, confirmacoes=0, negadas=0, guarda_jogo=None, falhas=0)
+
+# ---- achados do Tester (30/11): nunca encerrar sem hora de criação; arquivo adulterado; rodada com validade e ação agendada
+_f8 = _filho("jarvis_escuta.py_adulterado")
+for _rot, _dd in [("sem_criacao", {"pid": _f8.pid, "cadeia": []}), ("criacao_texto", {"pid": _f8.pid, "criacao": "agora", "cadeia": []}), ("criacao_zero", {"pid": _f8.pid, "criacao": 0, "cadeia": []}),
+                  ("criacao_booleana", {"pid": _f8.pid, "criacao": True, "cadeia": []}), ("pid_texto", {"pid": "abc", "criacao": 1.0, "cadeia": []}),
+                  ("pid_booleano", {"pid": True, "criacao": 1.0, "cadeia": []}), ("pid_negativo", {"pid": -5, "criacao": 1.0, "cadeia": []}),
+                  ("pid_gigante", {"pid": 10 ** 30, "criacao": 1.0, "cadeia": []}), ("pid_de_sistema", {"pid": 4, "criacao": 1.0, "cadeia": []}),
+                  ("cadeia_nao_lista", {"pid": 0, "cadeia": "texto"}), ("cadeia_com_lixo", {"pid": 0, "cadeia": [1, None, "x", {"pid": "y"}, {"pid": _f8.pid}]}),
+                  ("cadeia_gigante", {"pid": 0, "cadeia": [{"pid": _f8.pid}] * 5000})]:
+    try:
+        _n8 = ji.encerrar_dono(_dd, lambda m_: None)
+    except Exception as exc_:  # noqa: BLE001
+        _n8 = f"EXC {exc_!r}"
+    confere(f"instancia.adulterado_nao_encerra[{_rot}]", _n8 == 0 and _f8.poll() is None, f"{_n8} {_f8.poll()}")
+_f9 = _filho("programa_de_outro_projeto")
+confere("instancia.dono_sem_jarvis_na_linha_de_comando_nao_e_encerrado", ji.encerrar_dono({"pid": _f9.pid, "criacao": ji.criacao_do_processo(_f9.pid), "cadeia": []}, lambda m_: None) == 0 and _f9.poll() is None)
+_f10 = _filho("jarvis_escuta_so_o_nome")   # pai da cadeia: a linha precisa ser a do Jarvis de verdade (openjarvis / jarvis-escuta)
+confere("instancia.pai_que_so_cita_jarvis_escuta_mas_nao_e_do_openjarvis_nao_e_encerrado", ji.encerrar_dono({"pid": 0, "cadeia": [{"pid": _f10.pid, "criacao": ji.criacao_do_processo(_f10.pid), "nome": "python.exe"}]}, lambda m_: None) == 0 and _f10.poll() is None)
+ji.ARQ.write_text(json.dumps({"pid": "x", "criacao": "y", "ts": "z"}), "utf-8")
+_sit_ad = ji.situacao(mutex=lambda: True, dormir=lambda s_: None, espera=0)
+confere("instancia.situacao_com_arquivo_adulterado_nao_levanta", _sit_ad[0] in ("travado", "saudavel", "livre"), str(_sit_ad))
+ji.ARQ.unlink(missing_ok=True)
+# o dono verdadeiro (com 'jarvis_escuta' na linha E criação certa) continua sendo encerrado
+_f11 = _filho("jarvis_escuta.py_dono_de_verdade")
+confere("instancia.dono_verdadeiro_continua_sendo_encerrado", ji.encerrar_dono({"pid": _f11.pid, "criacao": ji.criacao_do_processo(_f11.pid), "cadeia": []}, lambda m_: None) == 1)
+# rodada: validade e ação agendada
+c.nova_rodada()
+_hud30.jogo_aberto = lambda: "Rainbow Six"
+_xv = _CtxResp("sim")
+confere("rodada.valida_logo_depois", c.guarda_jogo(_xv, "abrir o chrome") is True and c.rodada_viva() is True)
+c.RODADA["ts"] = time.time() - c.RODADA_VALIDADE_S - 1
+_xv2 = _CtxResp("não")
+confere("rodada.velha_nao_vale_e_pergunta_de_novo", c.rodada_viva() is False and c.guarda_jogo(_xv2, "abrir o chrome") is False and sum("Quer mesmo" in f_ for f_ in _xv2.falado) == 1)
+c.nova_rodada()
+c.RODADA["guarda_jogo"] = True   # o Gian disse sim há pouco
+_xv3 = _CtxResp("não")
+c._LOCAL_AGENDADA.ligada = True
+confere("rodada.acao_agendada_nao_herda_o_sim", c.guarda_jogo(_xv3, "abrir o chrome") is False and sum("Quer mesmo" in f_ for f_ in _xv3.falado) == 1)
+c._LOCAL_AGENDADA.ligada = False
+_viva_na_acao: list = []
+c.ACAO_EXEC["fn"] = lambda comando, cx: _viva_na_acao.append(c.rodada_viva()) or ""
+c.nova_rodada()
+c._disparar_acao({"tipo": "acao", "comando": "abre o chrome", "texto": "abrir o chrome"}, Ctx())
+confere("rodada.durante_a_acao_agendada_a_rodada_nao_vale_e_depois_volta", _viva_na_acao == [False] and c.rodada_viva() is True, str(_viva_na_acao))
+c.ACAO_EXEC["fn"] = None
+_hud30.jogo_aberto = _jogo_ant30
+c.RODADA.update(ativa=False, id=0, confirmacoes=0, negadas=0, guarda_jogo=None, falhas=0, ts=0.0)
+
+for _p in _filhos:
+    _matar_arvore(_p)
+ji.ARQ.unlink(missing_ok=True)
+
+# ===== 30/11: microfone com chiado alto e constante (headset sem fio defeituoso): o Jarvis ficava surdo, gastando o Whisper, sem avisar
+import threading as _th_r
+
+_rg = np.random.default_rng(5)
+
+
+def _ruido_alto(n, rms):
+    return [(_rg.standard_normal(ch.BLOCO) * rms).clip(-32768, 32767).astype(np.int16) for _ in range(n)]
+
+
+_avisos_r: list = []
+_trans_r: list = []
+_msgs_r: list = []
+_est_r: dict = {}
+# 40 s de chiado alto (RMS 11000, como o do headset): nada vai ao Whisper, o Gian é avisado UMA vez e o piso sobe acima do ruído
+_r_ = ch.ouvir_chamada(iter(_ruido_alto(500, 11000)), lambda w_: _trans_r.append(1) or "", ao_ruido=_avisos_r.append, info=_msgs_r.append, piso_inicial=None, estado=_est_r)
+confere("ruido_alto.nao_transcreve_chiado", len(_trans_r) == 0, str(len(_trans_r)))
+confere("ruido_alto.avisa_uma_vez_com_o_nivel", len(_avisos_r) == 1 and 8000 <= _avisos_r[0] <= 14000 and any("Ruído alto e constante" in m_ for m_ in _msgs_r), f"{_avisos_r} {_msgs_r}")
+confere("ruido_alto.piso_sobe_acima_do_ruido_e_para_de_cortar", _est_r["piso"] > 3500 and ch.limite_efetivo(_est_r["piso"]) > 11000, str(_est_r))
+confere("ruido_alto.marca_no_estado", _est_r.get("ruido_alto", 0) >= 8000)
+# o aviso é limitado no tempo (a cada AVISO_RUIDO_S)
+_avisos_r.clear(); _msgs_r.clear()
+_rel = {"t": 0.0}
+_blocos_r = _ruido_alto(125, 11000) + _ruido_alto(125, 11000)
+_est_r2: dict = {}
+_est_r2["piso"] = 5.0
+_ch_ant = ch.PISO_MAX_CORTE
+ch.PISO_MAX_CORTE = 100.0   # força um segundo corte (piso baixo) para provar o limite de tempo do aviso
+ch.ouvir_chamada(iter(_blocos_r), lambda w_: "", ao_ruido=_avisos_r.append, info=_msgs_r.append, piso_inicial=5.0, estado=_est_r2, relogio=lambda: _rel["t"])
+ch.PISO_MAX_CORTE = _ch_ant
+confere("ruido_alto.aviso_limitado_no_tempo", len(_avisos_r) == 1, str(_avisos_r))
+# ruído moderado e constante (abaixo de RUIDO_ALTO) continua como antes: o corte aprende o piso, sem aviso
+_avisos_r.clear(); _trans_r.clear()
+_est_r3: dict = {}
+ch.ouvir_chamada(iter(_ruido_alto(300, 600)), lambda w_: _trans_r.append(1) or "", ao_ruido=_avisos_r.append, info=lambda m_: None, piso_inicial=None, estado=_est_r3)
+confere("ruido_alto.ruido_moderado_nao_avisa", not _avisos_r and 100 < _est_r3["piso"] <= 800, f"{_avisos_r} {_est_r3}")
+# depois do chiado, uma fala normal (acima do novo limite) ainda acorda; e com ruído quieto a escuta normal nunca é afetada
+_est_r4 = {"piso": 8.0}
+_r_ = ch.ouvir_chamada(iter(_silencio(14) + _voz(10) + _silencio(12)), lambda w_: "Jarvis", ao_ruido=_avisos_r.append, info=lambda m_: None, piso_inicial=8.0, estado=_est_r4)
+confere("ruido_alto.escuta_normal_nao_muda", _r_ == "" and "ruido_alto" not in _est_r4)
+# a subida lenta do dia a dia continua limitada a 800 (o barulho do jogo não deixa o limite crescer)
+_est_r5 = {"piso": 8.0}
+ch.ouvir_chamada(iter(_ruido_alto(400, 280)), lambda w_: "", info=lambda m_: None, piso_inicial=8.0, estado=_est_r5)
+confere("ruido_alto.piso_do_dia_a_dia_nunca_passa_de_800", _est_r5["piso"] <= 800.0, str(_est_r5))
+_est_r6 = {"piso": 5000.0}   # veio de um corte anterior: quando o chiado acaba, o piso volta a cair
+ch.ouvir_chamada(iter(_silencio(30, nivel=3)), lambda w_: "", info=lambda m_: None, piso_inicial=5000.0, estado=_est_r6)
+confere("ruido_alto.piso_alto_decai_quando_o_ruido_acaba_e_a_escuta_volta", 5 <= _est_r6["piso"] < 1000, str(_est_r6))   # (nos 20 primeiros blocos quietos o piso aprende rápido: ~2 s de surdez, não minutos)
+_src_e = _insp.getsource(je.main)
+confere("ruido_alto.escuta_avisa_pela_bandeja", "ao_ruido=lambda nivel: notificar(" in _src_e and "Jarvis não consegue te ouvir" in _src_e)
+confere("ruido_alto.esperar_repassa_o_aviso", "ao_ruido=ao_ruido" in _insp.getsource(ch.esperar))
+confere("ruido_alto.gravar_fala_aceita_piso_alto", "PISO_MAX_CORTE" in _insp.getsource(ch.gravar_fala))
+# 30/11 (retorno do Tester): depois que o chiado alto PARA, o piso volta a cair depressa e a voz volta a acordar o Jarvis em poucos segundos
+# 30/11 (retorno do Tester): depois que o chiado alto PARA, o piso volta a cair depressa e a voz volta a acordar o Jarvis em poucos segundos
+_est_r7: dict = {}
+_ac_r7 = []
+_blocos_r7 = _ruido_alto(260, 11000) + _silencio(40, nivel=300) + _voz(10) + _silencio(12, nivel=300)
+_r7 = ch.ouvir_chamada(iter(_blocos_r7), lambda w_: (_ac_r7.append(1) or "Jarvis"), info=lambda m_: None, piso_inicial=None, estado=_est_r7)
+confere("ruido_alto.voz_acorda_logo_depois_do_chiado_parar", _r7 is not None and len(_ac_r7) >= 1, f"{_r7} {_ac_r7} {_est_r7}")
+
+# ===== 2/12: converter moedas (a conta é feita em Python, cotação grátis) e avisos do log de som baixo / quase "Jarvis"
+_http_antes = c._http
+_chamadas_h: list = []
+
+
+def _http_moeda(metodo, url, **kw):
+    _chamadas_h.append(url)
+    if "awesomeapi" in url:
+        cod_ = url.rsplit("/", 1)[-1].split("-")[0]
+        return 200, {f"{cod_}BRL": {"bid": {"JPY": "0.03477", "USD": "5.59", "EUR": "6.05"}[cod_]}}
+    return 200, {"result": "success", "rates": {"BRL": 0.03477}}
+
+
+c._http = _http_moeda
+ex._COTACOES.clear()
+confere("moeda.extrai_valor_e_moedas", ex.extrair_moeda("converta 5.590 ienes em reais") == (5590.0, "JPY", "BRL"), str(ex.extrair_moeda("converta 5.590 ienes em reais")))
+confere("moeda.mil_e_dolar", ex.extrair_moeda("converte 5 mil reais para dolar") == (5000.0, "BRL", "USD"))
+confere("moeda.simbolo_r$", ex.extrair_moeda("converte r$ 250,50 para euro") == (250.5, "BRL", "EUR"))
+confere("moeda.esse_valor_sem_numero", ex.extrair_moeda("converte esse valor em reais") == (None, None, "BRL"))
+confere("moeda.libra_so_esterlina", ex.extrair_moeda("converte 10 libras em reais")[1] is None and ex.extrair_moeda("converte 10 libras esterlinas em reais")[1] == "GBP")
+r_ = rodar("Converta 5.590 ienes em reais.")
+confere("moeda.conta_feita_em_python", r_ == "5.590 ienes são 194,36 reais, na cotação de agora: 1 iene é 0,0348 reais.", str(r_))
+_n_h = len(_chamadas_h)
+r_ = rodar("quanto são 5 mil ienes")
+confere("moeda.sem_destino_vira_reais_e_usa_cache", r_.startswith("5.000 ienes são 173,85 reais") and len(_chamadas_h) == _n_h, f"{r_} {_chamadas_h}")
+r_ = rodar("quanto vale 1 dólar em reais")
+confere("moeda.um_dolar", r_ == "1 dólar é 5,59 reais, na cotação de agora.", str(r_))
+r_ = rodar("converte 100 dólares para euros")
+confere("moeda.cruzada_pelo_real", r_.startswith("100 dólares são 92,4") and "euros" in r_, str(r_))
+for fala_ in ("quanto é 10 km em milhas", "quanto é 2 mais 2", "converte o arquivo em pdf", "quanto está o dólar hoje", "converte isso para inglês"):
+    confere(f"moeda.nao_atropela[{fala_}]", ex._converter_moeda(c.Fala(fala_), Ctx()) is None, fala_)
+# fonte principal cai: usa a segunda; as duas caem: avisa sem internet (sem inventar número)
+ex._COTACOES.clear()
+
+
+def _http_so_er(metodo, url, **kw):
+    if "awesomeapi" in url:
+        raise OSError("fora")
+    return 200, {"result": "success", "rates": {"BRL": 0.03477}}
+
+
+c._http = _http_so_er
+confere("moeda.segunda_fonte", rodar("converte 1000 ienes em reais") == "1.000 ienes são 34,77 reais, na cotação de agora: 1 iene é 0,0348 reais.")
+ex._COTACOES.clear()
+
+
+def _http_fora(metodo, url, **kw):
+    raise OSError("sem rede")
+
+
+c._http = _http_fora
+r_ = rodar("converte 1000 ienes em reais")
+confere("moeda.sem_internet_avisa", "sem internet" in r_ and not re.search(r"\d", r_), str(r_))
+c._http = _http_moeda
+ex._COTACOES.clear()
+# "esse valor": lê a seleção; sem moeda na seleção, pergunta; sem seleção, pergunta o valor e a moeda
+_jf_m = ex._janela_da_frente
+_combo_m = c._combo
+c._combo = _combo_copia   # (a cópia da seleção simulada: SEL)
+ex._janela_da_frente = lambda: (1, "pagina - Google Chrome", "chrome")
+SEL["texto"] = "5.590 ienes"; ESTADO["area"] = "antigo"
+r_ = rodar("Converta esse valor em reais")
+confere("moeda.esse_valor_le_a_selecao", r_.startswith("5.590 ienes são 194,36 reais") and ESTADO["area"] == "antigo", f"{r_} {ESTADO['area']}")
+SEL["texto"] = None; ESTADO["area"] = "texto grande " * 20
+ESTADO["respostas"] = ["5.590 ienes."]
+ctx_m = Ctx()
+r_ = rodar("Converta esse valor em reais", ctx_m)
+confere("moeda.esse_valor_sem_selecao_pergunta_e_converte", any("Qual é o valor e a moeda" in x for x in ctx_m.falado) and r_.startswith("5.590 ienes são 194,36 reais"), f"{ctx_m.falado} {r_}")
+SEL["texto"] = "5.590"; ESTADO["area"] = "antigo"; ESTADO["respostas"] = ["ienes"]
+ctx_m = Ctx()
+r_ = rodar("Converta esse valor em reais", ctx_m)
+confere("moeda.numero_sem_moeda_pergunta_a_moeda", any("Em que moeda" in x for x in ctx_m.falado) and r_.startswith("5.590 ienes são 194,36 reais"), f"{ctx_m.falado} {r_}")
+SEL["texto"] = None; ESTADO["area"] = "antigo"; ESTADO["respostas"] = []
+r_ = rodar("Converta esse valor em reais")
+confere("moeda.sem_resposta_nao_inventa", "Não ouvi o valor" in r_, str(r_))
+ex._janela_da_frente = _jf_m
+c._combo = _combo_m
+c._http = _http_antes
+ESTADO["respostas"] = []
+confere("moeda.registrada_nos_handlers", ex._converter_moeda in ex.HANDLERS and ex.HANDLERS.index(ex._converter_moeda) == ex.HANDLERS.index(ex._conta_passo_a_passo) + 1)
+
+# log do que quase foi "Jarvis" e do som baixo (sem texto de conversa)
+confere("quase_jarvis.parecido_mas_nao_bate", ch.quase_jarvis("Charvis, abre o chrome") and ch.quase_jarvis("Garbis") and not ch.quase_jarvis("Jarvis") and not ch.quase_jarvis("bom dia amor") and not ch.quase_jarvis("abre o chrome"))
+_msgs_q: list = []
+ch.ouvir_chamada(iter(_silencio(14) + _voz(10) + _silencio(12)), lambda w_: "Charvis", info=_msgs_q.append, piso_inicial=8.0, estado={"piso": 8.0})
+confere("quase_jarvis.vai_para_o_log", any("parece \"Jarvis\"" in m_ and "Charvis" in m_ for m_ in _msgs_q), str(_msgs_q))
+_msgs_q.clear()
+ch.ouvir_chamada(iter(_silencio(14) + _voz(10) + _silencio(12)), lambda w_: "tchau, até amanhã", info=_msgs_q.append, piso_inicial=8.0, estado={"piso": 8.0})
+confere("quase_jarvis.conversa_nao_vai_para_o_log", not any("tchau" in m_ for m_ in _msgs_q), str(_msgs_q))
+# som baixo (perto do limite): 1 aviso a cada 3 min, sem texto
+_msgs_q.clear(); _rel_q = {"t": 0.0}
+_baixo = [(np.random.default_rng(3).standard_normal(ch.BLOCO) * 40).astype(np.int16) for _ in range(40)]
+ch.ouvir_chamada(iter(_silencio(30, nivel=2) + _baixo[:5] + _silencio(20, nivel=2) + _baixo[:5] + _silencio(10, nivel=2)), lambda w_: "", info=_msgs_q.append, piso_inicial=5.0, estado={"piso": 5.0}, relogio=lambda: _rel_q["t"])
+confere("som_baixo.avisa_uma_vez_sem_texto", sum("Ouvi um som baixo" in m_ for m_ in _msgs_q) == 1, str(_msgs_q))
+_msgs_q.clear()
+ch.ouvir_chamada(iter(_silencio(30, nivel=2)), lambda w_: "", info=_msgs_q.append, piso_inicial=5.0, estado={"piso": 5.0})
+confere("som_baixo.silencio_nao_avisa", not any("som baixo" in m_ for m_ in _msgs_q), str(_msgs_q))
+
+
+# ===== 2/12 (achados do Tester): cotação NaN/absurda, valor negativo, "passa/transforma" sem destino, e o log só com a palavra parecida
+_http_antes2 = c._http
+c._http = lambda metodo, url, **kw: (200, {"JPYBRL": {"bid": "nan"}, "result": "success", "rates": {"BRL": float("nan")}})
+ex._COTACOES.clear()
+r_ = rodar("converte 1000 ienes em reais")
+confere("moeda.cotacao_nan_nao_quebra", "sem internet" in r_ and not re.search(r"\d", r_), str(r_))
+c._http = lambda metodo, url, **kw: (200, {"JPYBRL": {"bid": "1e12"}})
+ex._COTACOES.clear()
+r_ = rodar("converte 1000 ienes em reais")
+confere("moeda.cotacao_absurda_recusada", "sem internet" in r_ and "quadrilh" not in r_, str(r_))
+c._http = _http_antes2
+confere("moeda.negativo_nao_vira_positivo", ex._converter_moeda(c.Fala("converte -5 dólares em reais"), Ctx()) is None)
+for fala_ in ("transforma 2 euros em uma piada", "passa 5 dólares para o pai", "passa 5 dólares pro meu irmão"):
+    confere(f"moeda.nao_sequestra[{fala_}]", ex._converter_moeda(c.Fala(fala_), Ctx()) is None, fala_)
+_msgs_q2: list = []
+ch.ouvir_chamada(iter(_silencio(14) + _voz(10) + _silencio(12)), lambda w_: "Charvis, vou falar de coisas minhas aqui", info=_msgs_q2.append, piso_inicial=8.0, estado={"piso": 8.0})
+confere("quase_jarvis.log_so_com_a_palavra", any("Charvis" in m_ for m_ in _msgs_q2) and not any("coisas" in m_ or "minhas" in m_ for m_ in _msgs_q2), str(_msgs_q2))
+
+
+# ===== 2/12: modo análise ("analisa", "pensa bem", "compara", "vale a pena"): Gemini grátis com raciocínio; reserva local; nunca com dado sensível
+import jarvis_resumo_nuvem as _rn3
+_rn_antes = (_rn3.analisar, _rn3._config, _rn3._http)
+_chamadas_rn: list = []
+_jogo_antes3 = c._jogo_competitivo
+c._jogo_competitivo = lambda: None
+for fala_ in ("analisa se vale a pena comprar um notebook gamer agora", "pensa bem se devo mudar de emprego este ano", "compara python e java para quem está começando",
+              "quais os prós e contras de trabalhar remoto", "vale a pena comprar uma placa de vídeo nova agora", "o que você acha de aprender inglês técnico"):
+    _rn3.analisar = lambda instr, perg: (_chamadas_rn.append(perg) or "Vale a pena. Pelas razões de custo e uso.")
+    ctx_a = Ctx()
+    r_ = ex._analisar(c.Fala(fala_), ctx_a)
+    confere(f"analise.dispara[{fala_[:30]}]", r_ == "Vale a pena. Pelas razões de custo e uso." and any("pensar com calma" in x for x in ctx_a.falado) and not ctx_a.llm_chamadas, f"{r_} {ctx_a.falado}")
+for fala_ in ("analisa o que eu selecionei", "analisa o meu pc", "compara os arquivos da pasta", "valida se é verdade o que eu copiei", "abre o chrome", "o que acha disso",
+              "avalia o desempenho do computador", "vale a pena", "compara", "pensa bem"):
+    confere(f"analise.nao_atropela[{fala_}]", ex._analisar(c.Fala(fala_), Ctx()) is None, fala_)
+# privacidade: a análise sai do log e da conversa recente
+_pn_antes = c.PRIVADO.get("n", 0)
+_rn3.analisar = lambda instr, perg: "Resposta."
+ex._analisar(c.Fala("pensa bem se devo mudar de emprego este ano"), Ctx())
+confere("analise.marca_privado", c.PRIVADO["n"] > _pn_antes and c.PRIVADO["ate"] >= time.time() + 100, str(c.PRIVADO))
+# sem nuvem: responde pelo modelo local, pensando, com prazo
+_rn3.analisar = lambda instr, perg: ""
+ctx_a = Ctx()
+r_ = ex._analisar(c.Fala("compara python e java para quem está começando"), ctx_a)
+confere("analise.reserva_local", r_ == "resposta do modelo" and len(ctx_a.llm_chamadas) == 1 and ctx_a.llm_chamadas[0][2] is True, f"{r_} {ctx_a.llm_chamadas}")
+# pergunta sensível: nem tenta a nuvem
+_chamadas_rn.clear()
+_rn3.analisar = lambda instr, perg: (_chamadas_rn.append(perg) or "x")
+ctx_a = Ctx()
+r_ = ex._analisar(c.Fala("pensa bem se devo guardar minha senha no navegador"), ctx_a)
+confere("analise.sensivel_fica_no_pc", not _chamadas_rn and r_ == "resposta do modelo", f"{_chamadas_rn} {r_}")
+# jogo aberto: a placa é do jogo (só a nuvem responde)
+c._jogo_competitivo = lambda: "Helldivers 2"
+_rn3.analisar = lambda instr, perg: ""
+ctx_a = Ctx()
+r_ = ex._analisar(c.Fala("compara python e java para quem está começando"), ctx_a)
+confere("analise.jogo_aberto_sem_nuvem_nao_usa_a_placa", r_.startswith("Com o jogo aberto") and not ctx_a.llm_chamadas, f"{r_} {ctx_a.llm_chamadas}")
+_rn3.analisar = lambda instr, perg: "Compare pelo custo."
+confere("analise.jogo_aberto_com_nuvem_responde", ex._analisar(c.Fala("compara python e java para quem está começando"), Ctx()) == "Compare pelo custo.")
+c._jogo_competitivo = lambda: None
+# nem a nuvem nem o local: avisa, não trava
+_rn3.analisar = lambda instr, perg: ""
+
+
+class _CtxSemIA(Ctx):
+    def _llm(self, instrucao, pergunta, longo=False, **kw):
+        raise RuntimeError("modelo caiu")
+
+
+r_ = ex._analisar(c.Fala("compara python e java para quem está começando"), _CtxSemIA())
+confere("analise.sem_ia_avisa", r_.startswith("Não consegui pensar nisso"), str(r_))
+# resposta longa é cortada numa frase inteira (é falada)
+_rn3.analisar = lambda instr, perg: ("Frase de teste número um. " * 80).strip()
+r_ = ex._analisar(c.Fala("compara python e java para quem está começando"), Ctx())
+confere("analise.corta_em_frase_inteira", len(r_) <= 900 and r_.endswith("."), str(len(r_)))
+# a função da nuvem: só a pergunta (sem e-mail/telefone) vai; pergunta sensível nunca; falha pausa 30 s e devolve ""
+_rn3.analisar = _rn_antes[0]
+_corpos: list = []
+_rn3._config = lambda: ("chave-falsa", "gemini-teste")
+_rn3._http = lambda url, chave, corpo, prazo: (_corpos.append((url, corpo, prazo)) or {"candidates": [{"content": {"parts": [{"thought": True, "text": "pensando"}, {"text": "Vale **muito** a pena. Veja https://x.com agora."}]}}]})
+_rn3._ESTADO["pausado_ate"] = 0.0
+r_ = _rn3.analisar("instr", "vale a pena comprar isso? fale com joao@exemplo.com ou (11) 98765-4321")
+corpo_txt = json.dumps(_corpos[0][1]) if _corpos else ""
+confere("analise.nuvem_resposta_limpa_sem_pensamento", r_ == "Vale muito a pena. Veja agora." and _corpos and _corpos[0][2] == _rn3.PRAZO_ANALISE, f"{r_} {_corpos}")
+confere("analise.nuvem_tira_dado_pessoal", "joao@exemplo.com" not in corpo_txt and "98765" not in corpo_txt and "[dado removido]" in corpo_txt, corpo_txt[:300])
+_corpos.clear()
+confere("analise.nuvem_nunca_leva_sensivel", _rn3.analisar("instr", "pensa bem sobre a minha senha do banco") == "" and not _corpos)
+
+
+def _http_cai(url, chave, corpo, prazo):
+    raise OSError("fora")
+
+
+_rn3._http = _http_cai
+confere("analise.nuvem_falha_devolve_vazio_e_pausa", _rn3.analisar("instr", "compara python e java") == "" and _rn3._ESTADO["pausado_ate"] > time.time())
+_rn3._ESTADO["pausado_ate"] = 0.0
+_rn3.analisar, _rn3._config, _rn3._http = _rn_antes
+c._jogo_competitivo = _jogo_antes3
+confere("analise.registrada_nos_handlers", ex._analisar in ex.HANDLERS)
+
+
+# ===== 2/12 (achados do Tester no modo análise): diagnóstico de programa não é análise; prazo TOTAL da nuvem + local
+for fala_ in ("analisa porque o foobar não abre", "analisa o motivo do chrome não abre", "avalia por que o spotify travou", "compara por que o word não funciona direito"):
+    confere(f"analise.diagnostico_de_programa_fica_com_o_diag[{fala_}]", ex._analisar(c.Fala(fala_), Ctx()) is None, fala_)
+_rn4 = (_rn3.analisar, _rn3.PRAZO_ANALISE, ex.FOLGA_NUVEM, c._jogo_competitivo)
+c._jogo_competitivo = lambda: None
+_rn3.PRAZO_ANALISE, ex.FOLGA_NUVEM = 0.1, 0.1
+_rn3.analisar = lambda instr, perg: (threading.Event().wait(2.0) or "tarde demais")
+_t4 = time.monotonic()
+r_ = ex._analisar(c.Fala("compara python e java para quem está começando"), Ctx())
+confere("analise.nuvem_lenta_nao_prende_a_escuta_e_cai_no_local", r_ == "resposta do modelo" and time.monotonic() - _t4 < 1.5, f"{r_} {time.monotonic() - _t4:.2f}")
+_rn3.analisar, _rn3.PRAZO_ANALISE, ex.FOLGA_NUVEM, c._jogo_competitivo = _rn4
+confere("analise.prazos_somam_no_maximo_o_total", _rn3.PRAZO_ANALISE + ex.FOLGA_NUVEM + ex.MIN_ANALISE_LOCAL <= ex.PRAZO_ANALISE_LOCAL + 1, f"{_rn3.PRAZO_ANALISE} {ex.FOLGA_NUVEM} {ex.MIN_ANALISE_LOCAL} {ex.PRAZO_ANALISE_LOCAL}")
+
+
+# ===== 2/12 (noite): executável próprio do Jarvis (nome e ícone no Gerenciador de Tarefas) + limite de voz por piso
+import importlib.util as _ilu
+_aqui5 = Path(__file__).resolve().parent
+_inst5 = open(_aqui5 / "instalar-hey-jarvis.ps1", encoding="utf-8-sig").read().replace("\r\n", "\n")
+_cmd5 = _inst5[_inst5.index('$cmd = @"\n'):_inst5.index('\n"@', _inst5.index('$cmd = @"\n'))]
+confere("runtime.cmd_testa_o_executavel_proprio_antes_de_usar", 'if exist "%RT%" ("%RT%" -c "import pystray, PIL, ddgs, kokoro_onnx, nanobot, faster_whisper, sounddevice, psutil, tkinter" >nul 2>&1 && set "USARRT=1")' in _cmd5)
+confere("runtime.cmd_tem_caminho_pelo_runtime_e_reserva_pelo_uv", 'if defined USARRT goto partida_rt' in _cmd5 and '"%RT%" "%~dp0jarvis_escuta.py" %*' in _cmd5
+        and '"%UV%" run %OFFLINE% --no-sync --project "%SRC%"' in _cmd5 and "python \"%~dp0jarvis_escuta.py\" %*" in _cmd5)
+confere("runtime.cmd_nao_sonda_o_uv_quando_usa_o_runtime", _cmd5.index("if defined USARRT goto sem_uv") < _cmd5.index('python -c "pass"') < _cmd5.index(":sem_uv"))
+confere("runtime.cmd_mantem_a_reabertura_apos_falha_fatal", ":reabrir" in _cmd5 and "goto partida" in _cmd5 and 'set "SAIDA=%errorlevel%"' in _cmd5 and _cmd5.index(":saiu") < _cmd5.index('set "SAIDA=%errorlevel%"'))
+confere("runtime.cmd_usa_python_exe_para_nao_quebrar_a_cadeia_de_processos", "python.exe" in _cmd5 and "python.exe" in __import__("jarvis_instancia").NOMES_CADEIA)
+_ps5 = open(_aqui5 / "criar_runtime_jarvis.ps1", encoding="utf-8").read()
+confere("runtime.script_so_troca_a_pasta_se_o_teste_passar", _ps5.index("$testeImports") < _ps5.index("Rename-Item $Destino $velho") and "throw 'a copia do Python nao conseguiu importar" in _ps5)
+confere("runtime.script_nao_mexe_no_python_original_nem_encerra_processo", "Stop-Process" not in _ps5 and "Remove-Item $base" not in _ps5 and "personalizar_exe_jarvis.py" in _ps5 and "(Join-Path $novo 'python.exe')" in _ps5)
+confere("runtime.script_so_tem_ascii_para_o_powershell_5", all(ord(c_) < 128 for c_ in _ps5))
+_sp5 = _ilu.spec_from_file_location("personalizar_exe_jarvis", _aqui5 / "personalizar_exe_jarvis.py")
+_pe5 = _ilu.module_from_spec(_sp5)
+_sp5.loader.exec_module(_pe5)
+confere("runtime.versao_em_tupla", _pe5.versao_em_tupla("1.2.3") == (1, 2, 3) and _pe5.versao_em_tupla("1.0") == (1, 0, 0))
+_txt5 = _pe5.texto_versao("Jarvis", "1.0.0", "python.exe")
+confere("runtime.versao_do_exe_diz_jarvis", "StringStruct('FileDescription', 'Jarvis')" in _txt5 and "StringStruct('ProductName', 'Jarvis')" in _txt5 and "filevers=(1, 0, 0, 0)" in _txt5)
+confere("runtime.icone_existe", (_aqui5 / "jarvis.ico").stat().st_size > 1000)
+confere("runtime.personalizar_recusa_icone_inexistente", _pe5.main(["x", str(_aqui5 / "nao_existe.ico"), "Jarvis", "1.0.0", str(_aqui5 / "jarvis.ico")]) == 1 and _pe5.main(["x"]) == 2)
+# limite de voz por piso (jogo aberto: piso 7-25 e voz 115-180 não passava de 220)
+confere("piso.log_real_voz_115_passa_com_piso_ate_20", all(ch.limite_efetivo(p_) <= 115 for p_ in (5, 7.2, 10, 15, 18.3, 20)), str([ch.limite_efetivo(p_) for p_ in (5, 7.2, 10, 15, 18.3, 20)]))
+confere("piso.ruido_continua_3x_abaixo_do_limite", all(ch.limite_efetivo(p_) >= 3 * p_ for p_ in range(0, 400, 7)))
+
+
+# ===== 21/12: init.tcl herdado, cartão de abertura no canto, Jarvis + Ollama como par, menu da bandeja que não trava, menos ruído no log
+import importlib.util as _ilu6
+import tempfile as _tmp6
+_aqui6 = Path(__file__).resolve().parent
+# --- Tk: TCL_LIBRARY herdado do Jarvis.exe (PyInstaller) apontando para uma pasta que sumiu
+_env6 = {"TCL_LIBRARY": r"C:\Users\Gian\AppData\Local\Temp\_MEI00001e082\_tcl_data", "TK_LIBRARY": r"C:\nao\existe\tk8.6", "PATH": "x"}
+confere("tcl.remove_variaveis_que_apontam_para_pasta_inexistente", hud_.limpar_env_tcl(_env6) == ["TCL_LIBRARY", "TK_LIBRARY"] and list(_env6) == ["PATH"], str(_env6))
+with _tmp6.TemporaryDirectory() as _d6:
+    _env6b = {"TCL_LIBRARY": _d6}
+    confere("tcl.mantem_variavel_que_aponta_para_pasta_valida", hud_.limpar_env_tcl(_env6b) == [] and _env6b == {"TCL_LIBRARY": _d6})
+confere("tcl.hud_limpa_antes_de_criar_o_tk", _insp.getsource(hud_.Hud._executar).index("limpar_env_tcl()") < _insp.getsource(hud_.Hud._executar).index("tk.Tk()"))
+# --- launcher: ambiente limpo, --par, versão
+_sp6 = _ilu6.spec_from_file_location("jarvis_launcher_t6", _aqui6 / "jarvis_launcher.py")
+_jl6 = _ilu6.module_from_spec(_sp6)
+_sp6.loader.exec_module(_jl6)
+_amb6 = _jl6.ambiente_limpo({"TCL_LIBRARY": "a", "tk_library": "b", "TCLLIBPATH": "c", "_MEIPASS2": "d", "_PYI_APPLICATION_HOME_DIR": "e", "_pyi_archive_file": "f", "PATH": "p", "LOCALAPPDATA": "l"})
+confere("launcher.ambiente_limpo_tira_o_que_e_do_pyinstaller", _amb6 == {"PATH": "p", "LOCALAPPDATA": "l"}, str(_amb6))
+confere("launcher.iniciar_usa_o_ambiente_limpo", "env=ambiente_limpo()" in _insp.getsource(_jl6.iniciar))
+confere("launcher.par_com_jarvis_aberto_nao_mostra_cartao", _jl6.decidir("saudavel", False, par=True) == "ja_aberto_silencioso" and _jl6.decidir("saudavel", False) == "cartao_ja_aberto"
+        and _jl6.decidir("saudavel", True) == "ja_aberto_silencioso" and _jl6.decidir("livre", False, par=True) == "abrir" and _jl6.decidir("travado", False) == "reabrir_travado")
+confere("launcher.par_nao_mata_o_jarvis_travado_que_ainda_roda", _jl6.decidir("travado", False, par=True) == "ja_aberto_silencioso" and _jl6.decidir("travado", True, par=True) == "ja_aberto_silencioso")
+confere("launcher.par_reabre_quando_o_dono_ja_morreu", _jl6.decidir("travado", False, par=True, dono_vivo=False) == "reabrir_travado" and _jl6.decidir("travado", False, par=False, dono_vivo=False) == "reabrir_travado")
+confere("launcher.dono_vivo_com_pid_morto_e_falso", _jl6._dono_vivo({"pid": 2 ** 31 - 5, "criacao": 1.0}) is False and _jl6._dono_vivo(None) in (True, False))
+confere("par.sair_apaga_o_arquivo_de_instancia", "jarvis_instancia.apagar()" in _insp.getsource(je.Bandeja._sair) and _insp.getsource(je.Bandeja._sair).index("apagar()") < _insp.getsource(je.Bandeja._sair).rindex("os._exit"))
+_src_main6 = _insp.getsource(_jl6.main)
+confere("launcher.par_nao_apita_quando_ja_esta_aberto", '"--par" in sys.argv' in _src_main6 and "if not par:" in _src_main6)
+confere("launcher.par_com_jogo_nao_apita_ao_abrir", "if jogo:\n        if not par:" in _src_main6.replace("\r\n", "\n"))
+confere("launcher.versao_nova_1_2_1", _jl6.APP_VERSAO == "1.2.1" and 'APP_VERSAO = "1.2.1"' in (_aqui6 / "jarvis_launcher.py").read_text("utf-8"))
+# --- cartão de abertura no canto inferior da ÁREA ÚTIL (sem a barra de tarefas)
+import jarvis_abertura as _ab6
+_area6 = (0, 0, 1920, 1040)   # 1080p com barra de tarefas de 40 px
+_x6, _y6 = _ab6.posicao_canto(460, 250, _area6)
+confere("abertura.canto_inferior_direito_acima_da_barra", (_x6, _y6) == (1920 - 460 - 16, 1040 - 250 - 16) and _y6 + 250 <= 1040, f"{_x6},{_y6}")
+confere("abertura.canto_inferior_esquerdo", _ab6.posicao_canto(460, 250, _area6, "inf-esq") == (16, 1040 - 250 - 16))
+confere("abertura.canto_inferior_centro", _ab6.posicao_canto(460, 250, _area6, "inf-centro") == ((1920 - 460) // 2, 1040 - 250 - 16))
+confere("abertura.barra_de_tarefas_na_lateral_e_segundo_monitor", _ab6.posicao_canto(460, 250, (60, 0, 1980, 1080)) == (1980 - 460 - 16, 1080 - 250 - 16)
+        and _ab6.posicao_canto(460, 250, (1920, 0, 3840, 1040)) == (3840 - 460 - 16, 1040 - 250 - 16))
+confere("abertura.cartao_maior_que_a_area_nao_sai_dela", _ab6.posicao_canto(2000, 1200, _area6) == (0, 0))
+confere("abertura.canto_padrao_e_valor_desconhecido", _ab6.canto_escolhido("") == "inf-dir" and _ab6.canto_escolhido("xyz") == "inf-dir" and _ab6.canto_escolhido("INF-ESQ") == "inf-esq")
+confere("abertura.janela_usa_a_area_util_e_nao_o_meio_da_tela", "posicao_canto(larg, alt, area_util(raiz)" in _insp.getsource(_ab6._janela) and "// 3" not in _insp.getsource(_ab6._janela))
+# --- Jarvis + Ollama como par
+import jarvis_par as _par6
+
+
+class _P6:
+    ORDEM: list = []
+
+    def __init__(self, nome, args=(), exe=""):
+        self.info = {"name": nome, "cmdline": list(args)}
+        self.terminado = False
+        self.morto = False
+        self._exe = exe
+
+    def exe(self):
+        return self._exe
+
+    def terminate(self):
+        self.terminado = True
+        _P6.ORDEM.append(self.info["name"])
+
+    def kill(self):
+        self.morto = True
+
+
+_app6 = _P6("ollama app.exe", [r"C:\x\ollama app.exe"])
+_serve6 = _P6("ollama.exe", [r"C:\x\ollama.exe", "serve"])
+_runner6 = _P6("ollama.exe", [r"C:\x\ollama.exe", "runner", "--port", "5"])
+_run6 = _P6("ollama.exe", [r"C:\x\ollama.exe", "run", "qwen3.5:9b"])
+_chrome6 = _P6("chrome.exe", ["chrome.exe"])
+_llama6 = _P6("llama-server.exe", exe=r"C:\Users\x\AppData\Local\Programs\Ollama\lib\ollama\llama-server.exe")
+_llama_outro6 = _P6("llama-server.exe", ["llama-server.exe", "-m", "z"], exe=r"C:\LMStudio\llama-server.exe")
+_incerto6 = _P6("ollama.exe", [])   # linha de comando ilegível (processo elevado)
+confere("par.classifica_os_processos", [_par6.classificar(p_) for p_ in (_app6, _serve6, _runner6, _run6, _chrome6, _llama6, _llama_outro6, _incerto6)]
+        == ["app", "serve", "runner", "", "", "runner", "", "incerto"], str([_par6.classificar(p_) for p_ in (_app6, _serve6, _runner6, _run6, _chrome6, _llama6, _llama_outro6, _incerto6)]))
+confere("par.llama_server_de_outro_programa_nunca_e_alvo", _par6.encerrar_ollama(lambda m_: None, processos=[_llama_outro6, _incerto6], espera=0.01) == 0
+        and not _llama_outro6.terminado and not _incerto6.terminado and _par6.ollama_aberto([_incerto6]))
+confere("par.listar_processos_devolve_lista_e_so_le_a_cmdline_do_ollama", isinstance(_par6.listar_processos(), list) and "cmdline" not in _insp.getsource(_par6.listar_processos).split('"ollama.exe"')[0])
+confere("par.ollama_aberto_so_com_app_ou_servidor", _par6.ollama_aberto([_app6]) and _par6.ollama_aberto([_serve6]) and not _par6.ollama_aberto([_runner6, _run6, _chrome6]) and not _par6.ollama_aberto([]))
+_P6.ORDEM.clear()
+_n6 = _par6.encerrar_ollama(lambda m_: None, processos=[_chrome6, _run6, _serve6, _runner6, _app6, _llama6], espera=0.01)
+confere("par.encerrar_fecha_so_o_ollama_e_o_app_primeiro", _n6 == 4 and _app6.terminado and _serve6.terminado and _runner6.terminado and _llama6.terminado
+        and not _run6.terminado and not _chrome6.terminado and _P6.ORDEM[0] == "ollama app.exe", f"{_n6} {_P6.ORDEM}")
+confere("par.encerrar_sem_ollama_nao_faz_nada", _par6.encerrar_ollama(lambda m_: None, processos=[_chrome6, _run6]) == 0)
+_lista6 = {"x": []}
+_v6 = _par6.VigiaPar(ler=lambda: _lista6["x"], leituras=3)
+confere("par.vigia_nao_dispara_se_o_ollama_nunca_abriu", [_v6.passo() for _ in range(6)] == ["nunca_abriu"] * 6)
+_lista6["x"] = [_app6]
+confere("par.vigia_ve_o_ollama_aberto", _v6.passo() == "ok" and _v6.visto)
+_lista6["x"] = []
+confere("par.vigia_dispara_so_depois_de_varias_leituras_seguidas", [_v6.passo() for _ in range(3)] == ["espera", "espera", "fechou"])
+_v6 = _par6.VigiaPar(ler=lambda: _lista6["x"], leituras=3)
+_lista6["x"] = [_serve6]
+_v6.passo()
+_lista6["x"] = []
+_v6.passo()
+_v6.passo()
+_lista6["x"] = [_serve6]
+_v6.passo()
+_lista6["x"] = []
+confere("par.vigia_soluco_do_ollama_zera_a_contagem", [_v6.passo(), _v6.passo()] == ["espera", "espera"])
+_v6 = _par6.VigiaPar(ler=lambda: _lista6["x"], leituras=1)
+_lista6["x"] = [_app6]
+_v6.passo()
+_lista6["x"] = []
+_par6.pausar(30)
+confere("par.vigia_respeita_a_pausa_do_proprio_jarvis", _par6.pausado() and _v6.passo() == "pausado" and _v6.sem_ollama == 0)
+_par6._PAUSA["ate"] = 0.0
+confere("par.vigia_respeita_atualizacao_do_ollama", _par6.VigiaPar(ler=lambda: [], ocupado=lambda: True).passo() == "pausado" and not _par6.pausado())
+_disp6: list = []
+_lista7 = {"x": [_app6]}
+_leituras7: list = []
+_th6 = threading.Thread(target=_par6.vigiar, kwargs={"ao_fechar": lambda: _disp6.append(1), "info": lambda m_: None, "intervalo": 0.01,
+                                                      "ler": lambda: (_leituras7.append(1) or _lista7["x"])}, daemon=True)
+_th6.start()
+_fim7 = time.monotonic() + 5
+while len(_leituras7) < 5 and time.monotonic() < _fim7:   # (espera de verdade: outros testes trocam time.sleep)
+    threading.Event().wait(0.01)
+confere("par.vigia_ainda_nao_fechou_com_ollama_aberto", _disp6 == [] and _th6.is_alive() and len(_leituras7) >= 5)
+_lista7["x"] = []
+_th6.join(5)
+confere("par.vigia_fecha_o_jarvis_uma_vez_quando_o_ollama_some", _disp6 == [1] and not _th6.is_alive(), str(_disp6))
+_ant6 = os.environ.get("JARVIS_PAR_OLLAMA")
+os.environ["JARVIS_PAR_OLLAMA"] = "0"
+_off6 = _par6.ativo()
+del os.environ["JARVIS_PAR_OLLAMA"]
+_on6 = _par6.ativo()
+if _ant6 is not None:
+    os.environ["JARVIS_PAR_OLLAMA"] = _ant6
+confere("par.liga_e_desliga_por_JARVIS_PAR_OLLAMA", _off6 is False and _on6 is True)
+_fesc6 = (_aqui6 / "jarvis_escuta.py").read_text("utf-8")
+confere("par.sair_fecha_o_ollama_e_nunca_impede_de_sair", "jarvis_par.encerrar_ollama(info)" in _insp.getsource(je.Bandeja._sair) and "os._exit(0)" in _insp.getsource(je.Bandeja._sair)
+        and _insp.getsource(je.Bandeja._sair).index("encerrar_ollama") < _insp.getsource(je.Bandeja._sair).rindex("os._exit"))
+_src_sair6 = _insp.getsource(je.Bandeja._sair)
+confere("par.sair_tem_relogio_de_seguranca_e_avisa_que_esta_encerrando", "threading.Timer(PRAZO_SAIR_S, os._exit" in _src_sair6 and "marcar_encerrando()" in _src_sair6
+        and _src_sair6.index("threading.Timer") < _src_sair6.index("encerrar_ollama") and 0 < je.PRAZO_SAIR_S <= 20)
+confere("par.encerrando_impede_reabrir_o_ollama", "jarvis_par.encerrando()" in _insp.getsource(je.iniciar_ollama) and "jarvis_par.encerrando()" in _insp.getsource(je._reiniciar_ollama_travado))
+confere("par.reinicio_so_abre_o_app_sem_jogo", "not _jogo_agora()" in _insp.getsource(je._reiniciar_ollama_travado))
+import inspect as _insp8
+_src_ab8 = _insp8.getsource(_par6.abrir_app)
+confere("par.app_do_ollama_abre_minimizado", "wShowWindow = 7" in _src_ab8 and "STARTF_USESHOWWINDOW" in _src_ab8 and "_minimizar_janelas_do_pid" in _src_ab8)
+confere("par.escuta_abre_o_app_pelo_abrir_app_nos_dois_lugares", _insp8.getsource(je.iniciar_ollama).count("jarvis_par.abrir_app(") == 1 and "jarvis_par.abrir_app(" in _insp8.getsource(je._reiniciar_ollama_travado)
+        and "subprocess.Popen([str(app)]" not in _insp8.getsource(je.iniciar_ollama) + _insp8.getsource(je._reiniciar_ollama_travado))
+confere("par.minimizar_pid_inexistente_nao_trava_nem_minimiza", _par6._minimizar_janelas_do_pid(2 ** 31 - 3, prazo=0.5) == 0)
+_ps1_8 = (_aqui6.parent / "_RESTAURAR_PC" / "modificacoes" / "ollama_jarvis_par" / "aplicar_par_ollama_jarvis.ps1").read_text("utf-8")
+confere("par.atalho_do_menu_iniciar_abre_o_ollama_minimizado", '", 7, False' in _ps1_8)
+confere("par.minimizar_app_recente_so_mexe_em_app_novo", _par6.minimizar_app_recente(idade_max=-1.0) == 0 and "minimizar_app_recente()" in (_aqui6 / "jarvis_escuta.py").read_text("utf-8"))
+confere("par.app_aberto_conta_como_ollama_em_execucao", '"ollama app.exe"' in _insp.getsource(je._ollama_em_execucao))
+_v6 = _par6.VigiaPar(ler=lambda: _lista6["x"], leituras=2)
+_lista6["x"] = [_app6]
+_v6.passo()
+_lista6["x"] = None   # erro ao listar os processos
+confere("par.vigia_ignora_leitura_com_erro", [_v6.passo() for _ in range(5)] == ["sem_leitura"] * 5 and _v6.sem_ollama == 0)
+_lista6["x"] = [_serve6]   # o app saiu e ficou só um `serve` solto (ollama_oculto.vbs): conta como Ollama fechado
+confere("par.vigia_app_sumiu_com_serve_solto_fecha", [_v6.passo(), _v6.passo()] == ["espera", "fechou"])
+_v6 = _par6.VigiaPar(ler=lambda: _lista6["x"], leituras=2)
+_lista6["x"] = [_serve6]
+confere("par.vigia_so_serve_desde_o_inicio_continua_aberto", [_v6.passo(), _v6.passo(), _v6.passo()] == ["ok", "ok", "ok"])
+_lista6["x"] = [_incerto6]
+confere("par.vigia_cmdline_ilegivel_conta_como_aberto", _par6.VigiaPar(ler=lambda: _lista6["x"]).passo() == "ok")
+_par6.marcar_encerrando()
+confere("par.vigia_pausa_enquanto_o_jarvis_esta_saindo", _par6.encerrando() and _par6.VigiaPar(ler=lambda: [], leituras=1).passo() == "pausado")
+_par6._ENCERRANDO["v"] = False
+confere("par.main_liga_o_vigia_do_par_com_a_checagem_de_atualizacao", "target=jarvis_par.vigiar" in _fesc6 and '"ocupado": ollama_sendo_atualizado' in _fesc6)
+confere("par.reinicio_para_a_gpu_pausa_o_vigia", "jarvis_par.pausar(" in _insp.getsource(je._reiniciar_ollama_travado) and _insp.getsource(je._reiniciar_ollama_travado).index("pausar(") < _insp.getsource(je._reiniciar_ollama_travado).index("terminate()"))
+confere("par.abrir_o_jarvis_abre_o_app_do_ollama_e_com_jogo_so_o_serve", '"ollama app.exe"' in _insp.getsource(je.iniciar_ollama) and "not _jogo_agora()" in _insp.getsource(je.iniciar_ollama)
+        and '"serve"' in _insp.getsource(je.iniciar_ollama) and "ollama_sendo_atualizado()" in _insp.getsource(je.iniciar_ollama))
+for _f6 in ("fecha tudo", "Fecha tudo.", "Jarvis, fecha tudo", "fecha tudo, Jarvis", "fechar tudo", "encerra tudo", "Fechar o Jarvis e o Ollama", "fecha o jarvis", "feche tudo", "por favor, fecha tudo"):
+    confere(f"par.voz_fecha_tudo[{_f6}]", je.quer_fechar_tudo(_f6), _f6)
+for _f6 in ("fecha o chrome", "fecha tudo isso aqui", "abre tudo", "tchau", "pode parar", "encerrar", "fecha a janela", "fecha todas as abas", "fechar o navegador", "o que fecha tudo"):
+    confere(f"par.voz_nao_fecha_tudo[{_f6}]", not je.quer_fechar_tudo(_f6), _f6)
+confere("par.voz_fecha_tudo_vem_antes_do_pausar_e_fala_antes_de_sair", _fesc6.index("if quer_fechar_tudo(texto):") < _fesc6.index("if quer_sair(texto):")
+        and "falar(\"Fechando o Jarvis e o Ollama." in _fesc6)
+# --- menu da bandeja
+import jarvis_menu as _jm6
+confere("menu.ponto_limitado_a_area_util", _jm6.ponto_do_menu(1900, 1070, (0, 0, 1920, 1040)) == (1900, 1036) and _jm6.ponto_do_menu(100, 500, (0, 0, 1920, 1040)) == (100, 500)
+        and _jm6.ponto_do_menu(-50, -50, (0, 0, 1920, 1040)) == (4, 4) and _jm6.ponto_do_menu(5000, 5000, (0, 0, 1920, 1040)) == (1916, 1036))
+confere("menu.flags_do_popup", _jm6.FLAGS_MENU == (0x0008 | 0x0020 | 0x0100 | 0x0002) and _jm6.WM_NULL == 0)
+_fm6 = (_aqui6 / "jarvis_menu.py").read_text("utf-8")
+confere("menu.mesma_janela_no_primeiro_plano_e_como_dona", "self._api.primeiro_plano(hwnd)" in _fm6 and "self._api.mostrar(hmenu, hwnd, x, y)" in _fm6 and "self._api.postar_nulo(hwnd)" in _fm6)
+confere("menu.update_menu_nao_destroi_o_menu_aberto", "def update_menu(self) -> None:" in _fm6 and "return None" in _fm6.split("def update_menu(self) -> None:")[1].split("def ")[0])
+try:
+    import pystray as _pys6
+except ImportError:
+    _pys6 = None
+if _pys6 is not None and _jm6._BASE is not None:
+    _acoes6: list = []
+    _ev6 = threading.Event()
+
+    def _acao_b6(_i, _it):
+        _acoes6.append("b")
+        _ev6.set()
+
+    _menu6 = _pys6.Menu(_pys6.MenuItem("a", lambda _i, _it: _acoes6.append("a")), _pys6.MenuItem("b", _acao_b6), _pys6.MenuItem("c", lambda _i, _it: _acoes6.append("c")))
+    _ic6 = _jm6.criar_icone(_pys6, "teste_jarvis_menu", __import__("PIL.Image", fromlist=["Image"]).new("RGBA", (16, 16)), "t", _menu6)
+    confere("menu.usa_o_icone_corrigido_no_windows", type(_ic6).__name__ == "IconeJarvis" and isinstance(_ic6, _pys6.Icon))
+
+    class _Api6:
+        def __init__(self):
+            self.chamadas = []
+            self.escolha = 2
+
+        def primeiro_plano(self, h):
+            self.chamadas.append(("fg", h))
+
+        def cursor(self):
+            return (1900, 1070)
+
+        def area_util(self, x, y):
+            return (0, 0, 1920, 1040)
+
+        def mostrar(self, hmenu, dono, x, y):
+            self.chamadas.append(("menu", dono, x, y))
+            return self.escolha
+
+        def postar_nulo(self, h):
+            self.chamadas.append(("nulo", h))
+
+    _ic6._hwnd = 777
+    _ic6._api = _Api6()
+    _logs6: list = []
+    _ic6.registrar = _logs6.append
+    confere("menu.update_menu_nao_refaz_o_menu", _ic6.update_menu() is None and _ic6._menu_handle is None)
+    _r6 = _ic6._mostrar_menu()
+    confere("menu.abre_com_a_mesma_janela_sobe_da_area_util_e_manda_WM_NULL", _r6 == 2 and _ic6._api.chamadas == [("fg", 777), ("menu", 777, 1900, 1036), ("nulo", 777)], str(_ic6._api.chamadas))
+    confere("menu.dona_e_primeiro_plano_sao_a_janela_do_menu_e_nao_a_principal", "self._menu_hwnd or self._hwnd" in _fm6)
+    _ic6._menu_hwnd = 888
+    _ic6._fechou_em = float("-inf")
+    _ic6._api.chamadas.clear()
+    _ic6._api.escolha = 0
+    _ic6._mostrar_menu()
+    _ic6._api.escolha = 2
+    confere("menu.usa_a_janela_do_menu_quando_ela_existe", [c_[0] for c_ in _ic6._api.chamadas] == ["fg", "menu", "nulo"] and all(c_[1] == 888 for c_ in _ic6._api.chamadas), str(_ic6._api.chamadas))
+    _ic6._menu_hwnd = None
+    _ic6._api.chamadas.clear()
+    _ic6._fechou_em = time.monotonic()   # (o menu acabou de fechar: o teste seguinte confere que o mesmo clique não o reabre)
+    confere("menu.executa_so_o_item_escolhido_fora_da_thread_do_icone", _ev6.wait(3) and _acoes6 == ["b"], str(_acoes6))
+    _ic6._api.chamadas.clear()
+    confere("menu.o_clique_que_fecha_o_menu_nao_o_reabre", _ic6._mostrar_menu() == 0 and _ic6._api.chamadas == [])
+    _ic6._fechou_em = float("-inf")
+    _ic6._api.escolha = 0
+    confere("menu.sem_escolha_nao_executa_nada_e_libera_a_trava", _ic6._mostrar_menu() == 0 and _acoes6 == ["b"] and not _ic6._menu_aberto and _ic6._trava_menu.acquire(blocking=False) and not _ic6._trava_menu.release())
+    _ic6._fechou_em = float("-inf")
+    _ic6._trava_menu.acquire()
+    _ic6._api.chamadas.clear()
+    confere("menu.clique_duplo_enquanto_aberto_nao_abre_outro", _ic6._mostrar_menu() == 0 and _ic6._api.chamadas == [])
+    _ic6._trava_menu.release()
+
+    class _ApiQuebra(_Api6):
+        def mostrar(self, *a):
+            raise OSError("falha do Windows")
+
+    _ic6._api = _ApiQuebra()
+    _ic6._fechou_em = float("-inf")
+    confere("menu.erro_do_windows_nao_derruba_nem_prende_o_menu", _ic6._mostrar_menu() == 0 and not _ic6._menu_aberto and _ic6._trava_menu.acquire(blocking=False) and not _ic6._trava_menu.release())
+    confere("menu.erro_do_windows_vai_para_o_log_so_com_o_tipo", any("OSError" in t_ and "falha do Windows" not in t_ for t_ in _logs6), str(_logs6))
+    # texto do menu que levanta erro: abre o menu de emergência só com "Sair" (antes o menu não abria e ninguém sabia por quê)
+    _sairam6: list = []
+    _menu_ruim6 = _pys6.Menu(_pys6.MenuItem(lambda _it: 1 / 0, lambda _i, _it: None), _pys6.MenuItem("x", lambda _i, _it: None))
+    _ic_ruim6 = _jm6.criar_icone(_pys6, "teste_jarvis_menu_ruim", __import__("PIL.Image", fromlist=["Image"]).new("RGBA", (16, 16)), "t", _menu_ruim6,
+                                 registrar=_logs6.append, acao_sair=lambda _i, _it: _sairam6.append(1))
+    _api_r6 = _Api6()
+    _api_r6.escolha = 1
+    _ic_ruim6._hwnd = 5
+    _ic_ruim6._api = _api_r6
+    _r_ruim6 = _ic_ruim6._mostrar_menu()
+    threading.Event().wait(0.5)
+    confere("menu.texto_com_erro_abre_o_menu_de_emergencia_com_sair", _r_ruim6 == 1 and _sairam6 == [1] and _ic_ruim6.menu is _menu_ruim6
+            and any("ZeroDivisionError" in t_ for t_ in _logs6), f"{_r_ruim6} {_sairam6} {_logs6}")
+    _clicks6: list = []
+    _ic6._mostrar_menu = lambda: _clicks6.append(1) or 0
+    _ic6._on_notify(0, _jm6.WM_RBUTTONUP)
+    _ic6._on_notify(0, _jm6.WM_LBUTTONUP)
+    _ic6._on_notify(0, 0x0203)
+    confere("menu.clique_direito_e_esquerdo_abrem_o_menu", _clicks6 == [1, 1], str(_clicks6))
+    _caps6: list = []
+
+    class _Stub6:
+        def run_detached(self):
+            return None
+
+    _ant_criar6 = je.jarvis_menu.criar_icone
+    je.jarvis_menu.criar_icone = lambda pys, n, img, t, menu, **kw: (_caps6.append(menu) or _caps6.append(kw) or _Stub6())
+    try:
+        je.Bandeja(True)
+    finally:
+        je.jarvis_menu.criar_icone = _ant_criar6
+    confere("menu.bandeja_passa_o_log_e_o_sair_de_emergencia", callable(_caps6[1].get("registrar")) and callable(_caps6[1].get("acao_sair")), str(_caps6[1]))
+    _itens6 = list(_caps6[0].items)
+    _textos6 = [str(i_.text) for i_ in _itens6 if not callable(i_.text)]
+    confere("menu.menu_curto_cabe_sempre_na_tela", len(_itens6) <= 9, f"{len(_itens6)} itens: {_textos6}")
+    confere("menu.sair_e_o_ultimo_item_e_diz_que_fecha_o_ollama", str(_itens6[-1].text).startswith("Sair") and "Ollama" in str(_itens6[-1].text), str(_itens6[-1].text))
+    _mais6 = next(i_ for i_ in _itens6 if str(i_.text) == "Mais opções")
+    _sub6 = [str(i_.text) for i_ in _mais6.submenu.items if not callable(i_.text) and i_.text != "-"]
+    confere("menu.opcoes_raras_ficam_em_mais_opcoes", all(any(t_ in s_ for s_ in _sub6) for t_ in ("Mostrar efeito", "Agente com ferramentas", "Indicador na tela", "Celular", "Diagnóstico", "Como me chamar", "Sensibilidade", "Modo do agente")), str(_sub6))
+    confere("menu.pausar_modo_jogo_voz_e_log_ficam_no_topo", all(any(t_ in s_ for s_ in _textos6) for t_ in ("Pausar escuta", "Modo jogo", "Voz", "Abrir log")), str(_textos6))
+else:
+    confere("menu.sem_pystray_neste_python_so_testes_de_texto", True)
+confere("menu.bandeja_cria_o_icone_pelo_jarvis_menu", "jarvis_menu.criar_icone(pystray," in _insp.getsource(je.Bandeja.__init__))
+# --- log menos ruidoso
+confere("log.quase_jarvis_ignora_palavras_comuns", all(ch.quase_jarvis(p_) == "" for p_ in ("mais", "Mais", "abri", "aviso", "pais", "avisei", "usuários", "Cris", "Tris")), str([ch.quase_jarvis(p_) for p_ in ("mais", "abri", "pais")]))
+confere("log.quase_jarvis_continua_pegando_jarvis_mal_ouvido", all(ch.quase_jarvis(p_) != "" for p_ in ("Jorves", "Jardas", "Jerves", "Jarkins")), str([ch.quase_jarvis(p_) for p_ in ("Jorves", "Jardas", "Jerves", "Jarkins")]))
+confere("log.som_baixo_a_cada_15_min", ch.INTERVALO_SOM_BAIXO_S == 900.0 and "INTERVALO_SOM_BAIXO_S" in _insp.getsource(ch.ouvir_chamada))
+# --- instalador e atalho do Ollama
+_inst6 = (_aqui6 / "instalar-hey-jarvis.ps1").read_text("utf-8-sig").replace("\r\n", "\n")
+_cmd6 = _inst6[_inst6.index('$cmd = @"\n'):_inst6.index('\n"@', _inst6.index('$cmd = @"\n'))]
+confere("instalador.cmd_limpa_TCL_LIBRARY_e_TK_LIBRARY_antes_de_abrir", 'set "TCL_LIBRARY="' in _cmd6 and 'set "TK_LIBRARY="' in _cmd6 and _cmd6.index('set "TCL_LIBRARY="') < _cmd6.index(":partida"))
+confere("instalador.copia_os_modulos_novos", "'jarvis_par.py'" in _inst6 and "'jarvis_menu.py'" in _inst6)
+_ps6 = _aqui6.parent / "_RESTAURAR_PC" / "modificacoes" / "ollama_jarvis_par" / "aplicar_par_ollama_jarvis.ps1"
+_t6 = _ps6.read_text("utf-8")
+confere("par.atalho_script_existe_e_e_ascii", _ps6.is_file() and all(ord(c_) < 128 for c_ in _t6))
+confere("par.atalho_script_guarda_o_original_e_tem_desfazer", "par-ollama-atalho-original.json" in _t6 and "[switch]$Desfazer" in _t6 and "$jaNosso" in _t6 and "--par" in _t6)
+confere("par.atalho_script_so_mexe_no_menu_iniciar_do_usuario", "Start Menu\\Programs\\Ollama.lnk" in _t6 and "Startup" not in _t6.replace("pasta Inicializar", "") and "Stop-Process" not in _t6 and "taskkill" not in _t6.lower())
+confere("par.atalho_registrado_no_leia_me_de_restauracao", "ollama_jarvis_par" in (_aqui6.parent / "_RESTAURAR_PC" / "LEIA-ME_CLAUDE.md").read_text("utf-8"))
+
+
+# ======================================================================= 21/12: leitura mais humana (jarvis_fala_natural)
+import jarvis_fala_natural as _fn7
+confere("fala.naturalizar_abreviacoes", _fn7.naturalizar("vc pode me mandar a msg pq eu n vi, blz?") == "você pode me mandar a mensagem porque eu não vi, beleza?", _fn7.naturalizar("vc pode me mandar a msg pq eu n vi, blz?"))
+confere("fala.naturalizar_risada_e_letras_repetidas", _fn7.naturalizar("simmmm kkkkkk muito bom") == "sim ha ha ha muito bom" and _fn7.naturalizar("oiii, tudo bem??? haha") == "oi, tudo bem? ha ha ha", _fn7.naturalizar("oiii, tudo bem??? haha"))
+confere("fala.naturalizar_emoji_vira_sentimento", _fn7.naturalizar("Chego já 😂😂") == "Chego já (emoji de risada)" and "(emoji de coração)" in _fn7.naturalizar("te amo ❤️") and "🎈" not in _fn7.naturalizar("festa 🎈"), _fn7.naturalizar("Chego já 😂😂"))
+confere("fala.naturalizar_link_e_horas", _fn7.naturalizar("olha isso https://exemplo.com/abc?x=1 as 14h30") == "olha isso um link as 14 e 30" and _fn7.naturalizar("sai em 1h ou 20min") == "sai em 1 hora ou 20 minutos", _fn7.naturalizar("olha isso https://exemplo.com/abc?x=1 as 14h30"))
+confere("fala.link_colado_nao_engole_a_palavra_seguinte", _fn7.naturalizar("ok https://a.com,tchau amigo") == "ok um link, tchau amigo" and _fn7.naturalizar("veja https://x.com/a).") .startswith("veja um link") and _fn7.naturalizar("olha www.site.com.br. valeu") == "olha um link. valeu", _fn7.naturalizar("ok https://a.com,tchau amigo"))
+confere("fala.letras_repetidas_sem_estragar_palavras", _fn7.naturalizar("Carrrro novo e pessssoal, simmmm") == "Carro novo e pessoal, sim" and _fn7.naturalizar("*urgente* <b>hoje</b>") == "urgente hoje", _fn7.naturalizar("Carrrro novo e pessssoal, simmmm"))
+confere("fala.hr_nao_vira_hora", _fn7.naturalizar("falar com o HR") == "falar com o HR" and _fn7.naturalizar("falar com o hr") == "falar com o hr")
+confere("fala.naturalizar_caixa_alta_e_siglas", _fn7.naturalizar("CUIDADO com o PIX") == "cuidado com o PIX", _fn7.naturalizar("CUIDADO com o PIX"))
+confere("fala.naturalizar_nao_mexe_em_texto_normal", _fn7.naturalizar("Peguei pão presunto mussarela e uma coca sem açúcar") == "Peguei pão presunto mussarela e uma coca sem açúcar"
+        and _fn7.naturalizar("Tenho 3 reuniões amanhã, às 10:30 e às 15:00.") == "Tenho 3 reuniões amanhã, às 10:30 e às 15:00.")
+confere("fala.naturalizar_maiuscula_inicial", _fn7.naturalizar("Vc viu? Pq n veio?") == "Você viu? Porque não veio?", _fn7.naturalizar("Vc viu? Pq n veio?"))
+confere("fala.naturalizar_vazio_e_erro", _fn7.naturalizar("") == "" and _fn7.naturalizar(None) == "")
+_ant_nat7 = os.environ.get("JARVIS_FALA_NATURAL")
+os.environ["JARVIS_FALA_NATURAL"] = "0"
+confere("fala.desligada_le_literal", _fn7.naturalizar("vc blz kkkk") == "vc blz kkkk" and _fn7.montar("Ana", [("vc blz kkkk", False)]) == "Ana disse: vc blz kkkk")
+if _ant_nat7 is None:
+    del os.environ["JARVIS_FALA_NATURAL"]
+else:
+    os.environ["JARVIS_FALA_NATURAL"] = _ant_nat7
+confere("fala.montar_curta_so_regras_com_o_formato_de_sempre", _fn7.montar("Ana", [("vc blz kkkk", False)]) == "Ana disse: você beleza ha ha ha" and _fn7.ESTADO["ultimo"] == "regras"
+        and _fn7.montar("Ana", [("mandou uma imagem", True)]) == "Ana mandou uma imagem."
+        and _fn7.montar("Ana", [("oi", False), ("tudo bem?", False)]) == "Ana mandou 2 mensagens. Primeiro: oi. Depois: tudo bem?")
+
+
+class _HttpFalso7:
+    def __init__(self, carregado="qwen3.5-9b-jarvis", resposta="O João disse que chega uns 20 minutos atrasado e perguntou se dá para esperar.", erro=None, tags=()):
+        self.carregado, self.resposta, self.erro, self.tags, self.chamadas = carregado, resposta, erro, list(tags), []
+
+    def __call__(self, caminho, corpo, prazo):
+        self.chamadas.append((caminho, corpo))
+        if self.erro:
+            raise self.erro
+        if caminho == "/api/tags":
+            return {"models": [{"name": n_} for n_ in self.tags]}
+        if caminho == "/api/ps":
+            return {"models": [{"name": self.carregado}] if self.carregado else []}
+        return {"message": {"content": self.resposta}}
+
+
+_LONGA7 = [("vc pode me esperar uns 20 min? tô atrasado pq o transito tá mt pesado kkkk", False)]
+os.environ["JARVIS_FALA_IA"] = "1"
+_h7 = _HttpFalso7()
+_r7 = _fn7.montar("João", _LONGA7, usar_ia=lambda: True, http=_h7)
+_corpo7 = next(cc[1] for cc in _h7.chamadas if cc[0] == "/api/chat")
+confere("fala.longa_vai_para_o_modelo_ja_carregado", _r7 == "O João disse que chega uns 20 minutos atrasado e perguntou se dá para esperar." and _fn7.ESTADO["ultimo"] == "ia"
+        and _corpo7["model"] == "qwen3.5-9b-jarvis" and _corpo7["think"] is False and _corpo7["stream"] is False, str(_r7))
+confere("fala.modelo_recebe_o_texto_ja_naturalizado_e_nao_muda_o_contexto", "você pode me esperar" in _corpo7["messages"][1]["content"] and "kkkk" not in _corpo7["messages"][1]["content"]
+        and "num_ctx" not in _corpo7["options"])
+_h7 = _HttpFalso7(carregado="")
+confere("fala.sem_nenhum_modelo_no_ollama_le_pelas_regras_sem_baixar_nada", _fn7.montar("João", _LONGA7, usar_ia=lambda: True, http=_h7).startswith("João disse: você pode me esperar")
+        and [cc[0] for cc in _h7.chamadas] == ["/api/ps", "/api/tags"] and _fn7.ESTADO["ultimo"] == "sem_ia:modelo_indisponivel")
+_avisos7: list = []
+_fn7.AVISAR["fn"] = lambda: _avisos7.append(1)
+_h7 = _HttpFalso7(carregado="", tags=["qwen3.5:9b", "qwen3.5-9b-jarvis:latest"])
+_r7 = _fn7.montar("João", _LONGA7, usar_ia=lambda: True, http=_h7)
+_corpo7f = next(cc[1] for cc in _h7.chamadas if cc[0] == "/api/chat")
+confere("fala.modelo_descarregado_e_carregado_com_aviso_e_prazo_longo", _fn7.ESTADO["ultimo"] == "ia" and _avisos7 == [1] and _corpo7f["model"] == "qwen3.5-9b-jarvis:latest", f"{_fn7.ESTADO} {_avisos7}")
+_avisos7.clear()
+_h7 = _HttpFalso7()
+_fn7.montar("João", _LONGA7, usar_ia=lambda: True, http=_h7)
+confere("fala.modelo_ja_carregado_nao_avisa", _avisos7 == [])
+_fn7.AVISAR["fn"] = None
+_h7 = _HttpFalso7()
+confere("fala.com_jogo_aberto_nem_chama_o_ollama", _fn7.montar("João", _LONGA7, usar_ia=lambda: False, http=_h7).startswith("João disse:") and _h7.chamadas == [] and _fn7.ESTADO["ultimo"] == "sem_ia:jogo_aberto")
+_h7 = _HttpFalso7(erro=TimeoutError("demorou"))
+confere("fala.erro_do_modelo_cai_nas_regras_e_guarda_so_o_tipo", _fn7.montar("João", _LONGA7, usar_ia=lambda: True, http=_h7).startswith("João disse:")
+        and _fn7.ESTADO["ultimo"].startswith("sem_ia:") and "demorou" not in _fn7.ESTADO["ultimo"])
+_h7 = _HttpFalso7(resposta="O João disse que chega em 25 minutos.")
+confere("fala.resposta_que_perdeu_um_numero_e_rejeitada", _fn7.montar("João", _LONGA7, usar_ia=lambda: True, http=_h7).startswith("João disse:") and _fn7.ESTADO["ultimo"] == "sem_ia:resposta_rejeitada")
+confere("fala.resposta_com_numero_inventado_e_rejeitada", not _fn7.resposta_valida("chega 15h", "Ele chega às 15 e pagou 999 reais.") and _fn7.resposta_valida("chega 15 horas", "Ele chega às 15 horas."))
+confere("fala.usar_ia_que_da_erro_nao_derruba_a_leitura", _fn7.montar("João", _LONGA7, usar_ia=lambda: 1 / 0, http=_HttpFalso7()).startswith("João disse:"))
+confere("fala.resposta_com_formatacao_ou_gigante_e_rejeitada", not _fn7.resposta_valida("vem 20", "**vem** 20") and not _fn7.resposta_valida("vem 20", "vem 20 " + "a" * 900) and not _fn7.resposta_valida("vem", "") and _fn7.resposta_valida("vem 20", "Ele pediu para você vir 20."))
+os.environ["JARVIS_FALA_IA"] = "0"
+_h7 = _HttpFalso7()
+confere("fala.JARVIS_FALA_IA_0_desliga_so_a_camada_2", _fn7.montar("João", _LONGA7, usar_ia=lambda: True, http=_h7).startswith("João disse:") and _h7.chamadas == [])
+_h7 = _HttpFalso7(carregado="nomic-embed-text:latest")
+confere("fala.modelo_de_embedding_nao_serve", _fn7.modelo_carregado(_h7) == "")
+_fz7 = (_aqui6 / "jarvis_zap.py").read_text("utf-8")
+confere("fala.zap_usa_o_montar_nos_dois_caminhos", _fz7.count("fn.montar(") == 2 and "import jarvis_fala_natural as fn" in _fz7)
+confere("fala.zap_notificacao_e_janela_usam_a_camada_1", "disse: você" in jz._fala_conversa("Ana", ["vc blz?"]) or jz._fala_conversa("Ana", ["vc blz?"]).startswith("Ana disse: você beleza"), jz._fala_conversa("Ana", ["vc blz?"]))
+confere("fala.instalador_copia_o_modulo", "'jarvis_fala_natural.py'" in (_aqui6 / "instalar-hey-jarvis.ps1").read_text("utf-8-sig"))
+# ======================================================================= 22/12: texto copiado/selecionado lido como gente (acentos, abreviações, pausas)
+confere("leitura_natural.acentos_que_faltam", _fn7.naturalizar("nao sei se ja vai, ate la so tambem entao") == "não sei se já vai, até lá só também então", _fn7.naturalizar("nao sei se ja vai, ate la so tambem entao"))
+confere("leitura_natural.palavras_com_acento_ja_certo_nao_mudam", _fn7.naturalizar("Não é você, é ele. Já está lá até as 17:30.") == "Não é você, é ele. Já está lá até as 17:30.")
+confere("leitura_natural.girias_do_chat", _fn7.naturalizar("hj foi o joao, dps agr vcs tbm ta ne") == "hoje foi o joao, depois agora vocês também tá né", _fn7.naturalizar("hj foi o joao, dps agr vcs tbm ta ne"))
+confere("leitura_natural.palavras_ambiguas_ficam", _fn7.naturalizar("ele e meio chato, esta aqui") == "ele e meio chato, esta aqui" and _fn7.naturalizar("rs ok") == "ha ha ha ok", _fn7.naturalizar("rs ok"))
+_conv8 = "[10:33, 22/12/2026] Lucas Teste: todo dia... ele faz uma\n[10:33, 22/12/2026] Lucas Teste: se nao é na geral\n[10:34, 22/12/2026] Ana: hj foi o joao"
+_lc8 = c.limpar_conversa(_conv8)
+confere("leitura_natural.cada_mensagem_vira_uma_frase_com_pausa", _lc8 == "Lucas Teste: todo dia... ele faz uma. se nao é na geral. Ana: hj foi o joao", _lc8)
+_r8 = c.ler_em_partes(_conv8, privado=True)
+confere("leitura_natural.ler_em_partes_usa_as_regras", _r8 == "Lucas Teste: todo dia... ele faz uma. se não é na geral. Ana: hoje foi o joao", _r8)
+_orig8 = "Lucas Teste: nao gosto desse maluco. ele ve que tudo que faz nao serve para mt coisa e fala merda 3 vezes"
+confere("leitura_natural.validacao_aceita_so_o_mesmo_texto", _fn7.leitura_valida(_orig8, "Lucas Teste: não gosto desse maluco. Ele vê que tudo que faz não serve para muita coisa e fala merda 3 vezes.")
+        and not _fn7.leitura_valida(_orig8, "Ele não gosta do colega.")                                              # resumo
+        and not _fn7.leitura_valida(_orig8, "Lucas Teste: não gosto desse maluco. Ele vê que tudo que faz não serve para muita coisa e fala merda 4 vezes.")   # número mudou
+        and not _fn7.leitura_valida(_orig8, "**Lucas Teste**: não gosto desse maluco. ele vê que tudo que faz não serve para muita coisa e fala merda 3 vezes")   # formatação
+        and not _fn7.leitura_valida(_orig8, "Lucas Teste: não gosto desse maluco e acho que ele deveria pedir demissão imediatamente porque é horrível 3 vezes"))   # inventou
+_blocos8 = _fn7._blocos(("Frase um. " * 200).strip(), 650)
+confere("leitura_natural.blocos_respeitam_o_limite_e_nao_perdem_texto", all(len(b_) <= 650 for b_ in _blocos8) and " ".join(_blocos8).replace("  ", " ") == ("Frase um. " * 200).strip() and len(_blocos8) >= 3)
+
+
+class _HttpLeitura8:
+    def __init__(self, modo="ok"):
+        self.modo, self.chamadas = modo, []
+
+    def __call__(self, caminho, corpo, prazo):
+        self.chamadas.append(caminho)
+        if caminho == "/api/ps":
+            return {"models": [{"name": "qwen3.5-9b-jarvis"}]}
+        if caminho == "/api/tags":
+            return {"models": [{"name": "qwen3.5-9b-jarvis:latest"}]}
+        entrada = corpo["messages"][-1]["content"]
+        if self.modo == "erro":
+            raise TimeoutError("demorou")
+        if self.modo == "resumo":
+            return {"message": {"content": "Ele reclama do chefe."}}
+        return {"message": {"content": entrada.replace("meio chato", "meio chato,").replace("n\u00e9", "n\u00e9").replace(" e meio", " é meio")}}
+
+
+os.environ["JARVIS_FALA_IA"] = "1"
+_txt8 = "Lucas Teste: ele e meio chato corrigir no meio da daily ne pessoal, nao vou mais fazer isso nunca mais com ninguem aqui hoje"
+_h8 = _HttpLeitura8()
+_o8 = _fn7.preparar_leitura(_txt8, usar_ia=lambda: True, http=_h8)
+confere("leitura_natural.modelo_conserta_o_e_vira_é", " é meio" in _o8 and "não vou mais" in _o8 and _fn7.ESTADO["ultimo"].startswith("ia:"), f"{_o8} | {_fn7.ESTADO['ultimo']}")
+_o8 = _fn7.preparar_leitura(_txt8, usar_ia=lambda: True, http=_HttpLeitura8("resumo"))
+confere("leitura_natural.resumo_do_modelo_e_descartado_fica_so_as_regras", _o8 == _fn7.naturalizar(_txt8), _o8)
+_o8 = _fn7.preparar_leitura(_txt8, usar_ia=lambda: True, http=_HttpLeitura8("erro"))
+confere("leitura_natural.erro_do_modelo_fica_so_as_regras", _o8 == _fn7.naturalizar(_txt8) and _fn7.ESTADO["ultimo"].startswith("sem_ia:") and "demorou" not in _fn7.ESTADO["ultimo"])
+_h8 = _HttpLeitura8()
+_fn7.preparar_leitura(_txt8, usar_ia=lambda: False, http=_h8)
+confere("leitura_natural.com_jogo_aberto_nem_chama_o_ollama", _h8.chamadas == [] and _fn7.ESTADO["ultimo"] == "sem_ia:jogo_aberto")
+_h8 = _HttpLeitura8()
+_fn7.preparar_leitura("vc blz?", usar_ia=lambda: True, http=_h8)
+_fn7.preparar_leitura("x " * 2000, usar_ia=lambda: True, http=_h8)
+confere("leitura_natural.texto_curto_ou_enorme_so_regras", _h8.chamadas == [])
+os.environ["JARVIS_FALA_IA"] = "0"
+confere("leitura_natural.texto_vazio_e_desligado", _fn7.preparar_leitura("") == "" and _fn7.preparar_leitura("   ") == "   ")
+_ant8 = os.environ.get("JARVIS_FALA_NATURAL")
+os.environ["JARVIS_FALA_NATURAL"] = "0"
+confere("leitura_natural.desligada_le_como_esta", _fn7.preparar_leitura("nao sei hj") == "nao sei hj")
+if _ant8 is None:
+    del os.environ["JARVIS_FALA_NATURAL"]
+else:
+    os.environ["JARVIS_FALA_NATURAL"] = _ant8
+_src_area8 = _insp.getsource(c._area)
+confere("leitura_natural.area_de_transferencia_avisa_se_precisar_carregar_o_modelo", "jarvis_fala_natural.AVISAR" in _src_area8 and "ler_em_partes(texto, privado=True)" in _src_area8)
+# --- 22/12 (melhorias da análise do projeto): núcleo, chamada, leitura, comandos, segurança
+import inspect as _i22, tempfile as _tf22, wave as _wv22, io as _io22, threading as _th22
+import jarvis_stt as _stt22, jarvis_instancia as _ji22, jarvis_chamada as _jc22, jarvis_fala_natural as _fn22, jarvis_zap as _jz22
+import jarvis_ia as _ia22, jarvis_agente as _ag22, jarvis_otimizar as _ot22
+_src_desc = _i22.getsource(_stt22.Transcritor._descarregar) + _i22.getsource(_stt22.Transcritor._tentar)
+confere("stt22.sem_gc_collect_na_troca_de_modelo", not re.search(r"^\s*gc\.collect\(", _src_desc, re.M))
+
+# bipe/som com prazo: o sd.wait() preso não segura mais o FALA_LOCK
+_paradas22 = []
+_sd_stop22 = je.sd.stop
+je.sd.stop = lambda: _paradas22.append(1)
+_bloqueia22 = _th22.Event()
+_t22 = time.time()
+_ok22 = je.tocar_wav_com_prazo(lambda d, sample_rate=0: _bloqueia22.wait(5), b"x", 24000, 0.3)
+confere("som22.prazo_estourado_segue_e_para_o_audio", _ok22 is False and _paradas22 == [1] and time.time() - _t22 < 2.0, f"{_ok22} {_paradas22}")
+_bloqueia22.set()
+confere("som22.som_normal_termina", je.tocar_wav_com_prazo(lambda d, sample_rate=0: None, b"x", 24000, 1.0) is True)
+try:
+    je.tocar_wav_com_prazo(lambda d, sample_rate=0: (_ for _ in ()).throw(RuntimeError("x")), b"x", 24000, 1.0)
+    _lev22 = False
+except RuntimeError:
+    _lev22 = True
+confere("som22.erro_do_som_chega_em_quem_chamou", _lev22)
+je.sd.stop = _sd_stop22
+confere("som22.duracao_do_wav", abs(je._duracao_wav(je._onda_bip([(440, 0.5)]), 24000) - 0.5) < 0.02)
+confere("som22.bipes_usam_prazo", "tocar_wav_com_prazo" in _i22.getsource(je._bip_sem_trava) and "tocar_wav_com_prazo" in _i22.getsource(je.bip_ouvindo)
+        and "tocar_wav_com_prazo(play_wav, resultado.audio" in _i22.getsource(je.main))
+
+# "para" entre pedaços da leitura não se perde
+_tocou22 = []
+_sd_play22 = je.sd.play
+je.sd.play = lambda *a, **k: _tocou22.append(1)
+je.PARAR_FALA.set()
+je.tocar_amostras(np.zeros(2400, dtype=np.int16), 24000, limpar=False)
+confere("fala22.pedaco_seguinte_respeita_o_parar", _tocou22 == [] and je.PARAR_FALA.is_set())
+je.sd.play = _sd_play22
+je.PARAR_FALA.clear()
+_par22 = _th22.Event()
+def _gerar22(p):
+    _par22.set()
+    return np.zeros(10, dtype=np.int16), 24000
+confere("fala22.parar_durante_a_sintese_nao_toca", je.falar_em_pedacos("a. " * 400, _gerar22, lambda a, s: _tocou22.append(2), _par22) == 0 and 2 not in _tocou22)
+
+# um vigia da fala por vez
+_carregou22 = []
+_cw22 = je.carregar_wakeword
+je.carregar_wakeword = lambda: _carregou22.append(1)
+je._VIGIA_FALA_TRAVA.acquire()
+try:
+    je._vigia_da_fala(_th22.Event())
+finally:
+    je._VIGIA_FALA_TRAVA.release()
+je.carregar_wakeword = _cw22
+confere("fala22.um_vigia_por_vez", _carregou22 == [])
+confere("escuta22.vigia_do_ollama_nunca_morre", "except Exception" in _i22.getsource(je.vigiar_ollama))
+_src_main22 = _i22.getsource(je.main)
+confere("escuta22.laco_principal_da_sinal_de_vida", "jarvis_instancia.sinal_de_vida()" in _src_main22 and 'jarvis_chamada.VIDA["fn"] = jarvis_instancia.sinal_de_vida' in _src_main22
+        and "jarvis_instancia.sinal_de_vida()" in _i22.getsource(je.esperar_hey_jarvis) and "jarvis_instancia.sinal_de_vida()" in _i22.getsource(je.tocar_amostras))
+confere("escuta22.erro_ao_iniciar_solta_a_instancia", "jarvis_instancia.parar_batimento()" in _src_main22.split("ERRO ao iniciar")[1][:700]
+        and "jarvis_instancia.apagar()" not in _src_main22.split("ERRO ao iniciar")[1][:700])
+confere("escuta22.portaudio_reinicia_no_3o_erro", "reiniciar_audio()" in _src_main22 and "erros_seguidos >= 3" in _src_main22)
+confere("escuta22.chamada_sem_comando_vai_para_o_log", "Chamada sem comando" in _src_main22)
+confere("escuta22.sair_registra_motivo_e_desliga_chatterbox", "Encerrando: Sair" in _i22.getsource(je.Bandeja._sair) and "desligar_servidor" in _i22.getsource(je.Bandeja._sair))
+
+# celular: teclado/energia/scripts/área de transferência só pela voz no PC
+for _p22 in ["digita rm -rf", "aperta enter", "Jarvis, cola o texto", "desliga o computador", "reinicia o pc em 10 minutos", "executa o comando backup",
+             "le o que eu copiei", "o que tem na area de transferencia", "agenda o desligamento"]:
+    confere(f"remoto22.bloqueia[{_p22}]", bool(je.pedido_remoto_bloqueado(_p22)), _p22)
+for _p22 in ["abre o chrome", "que horas sao", "toca uma musica", "desliga a musica", "qual a previsao do tempo", "quem mandou mensagem"]:
+    confere(f"remoto22.deixa[{_p22}]", je.pedido_remoto_bloqueado(_p22) == "", _p22)
+os.environ["JARVIS_REMOTO_TUDO"] = "1"
+confere("remoto22.chave_volta_ao_antigo", je.pedido_remoto_bloqueado("aperta enter") == "")
+os.environ.pop("JARVIS_REMOTO_TUDO", None)
+
+# batimento ligado ao laço principal
+_arq22 = Path(_tf22.mkdtemp()) / "inst.json"
+_arq_ant22, _est_ant22 = _ji22.ARQ, dict(_ji22._ESTADO)
+_ji22.ARQ = _arq22
+_orig22 = {"pid": 4242, "ts": 1.0, "criacao": 0.0}
+_ji22._ESTADO.update(apagado=False, avisou=False, progresso=1000.0)
+_ji22._gravar(dict(_orig22))
+confere("inst22.batimento_ok", _ji22.passo_batimento(4242, _orig22, lambda: 1010.0) == "ok" and _ji22.ler()["ts"] == 1010.0)
+_arq22.unlink()
+confere("inst22.leitura_vazia_regrava", _ji22.passo_batimento(4242, _orig22, lambda: 1020.0) == "regravado" and _ji22.ler().get("pid") == 4242)
+_avisos22 = []
+_ji22._ESTADO["ultima_batida"] = 1000.0 + _ji22.PRAZO_PROGRESSO_S   # batidas em dia: o PC não dormiu
+confere("inst22.laco_parado_nao_renova", _ji22.passo_batimento(4242, _orig22, lambda: 1000.0 + _ji22.PRAZO_PROGRESSO_S + 5, _avisos22.append) == "parado"
+        and _ji22.ler()["ts"] == 1020.0 and len(_avisos22) == 1)
+_ji22._ESTADO["ultima_batida"] = 1500.0
+confere("inst22.depois_de_dormir_da_um_ciclo_de_folga", _ji22.passo_batimento(4242, _orig22, lambda: 1900.0) == "ok")
+_ji22.sinal_de_vida(lambda: 2000.0)
+confere("inst22.sinal_de_vida_volta_a_renovar", _ji22.passo_batimento(4242, _orig22, lambda: 2005.0) == "ok")
+_ji22._gravar({"pid": 999, "ts": 1.0})
+confere("inst22.outro_dono_para", _ji22.passo_batimento(4242, _orig22, lambda: 2006.0) == "outro")
+_ji22._ESTADO["apagado"] = True
+confere("inst22.depois_de_apagar_nao_regrava", _ji22.passo_batimento(4242, _orig22, lambda: 2007.0) == "apagado")
+_ji22.ARQ = _arq_ant22
+_ji22._ESTADO.update(_est_ant22)
+
+# chamada: variantes do Whisper em fala curta
+for _s22 in ["Jorves.", "Ei, Jerves", "Jardas abre o chrome", "Jarkins", "Jarverte!"]:
+    confere(f"chamada22.variante_chama[{_s22}]", _jc22.e_chamada(_s22)[0], _s22)
+for _s22 in ["o jardim está bonito hoje", "Jardim está bonito hoje e amanhã", "Gordo", "geral", "gerar"]:
+    confere(f"chamada22.nao_chama[{_s22}]", not _jc22.e_chamada(_s22)[0], _s22)
+confere("chamada22.nomes_comuns_nao_chamam", not _jc22.e_chamada("Jordana, vem cá")[0] and not _jc22.e_chamada("Jarbas chegou")[0])
+confere("chamada22.resto_depois_da_variante", _jc22.e_chamada("Jardas abre o chrome") == (True, "abre o chrome"))
+confere("chamada22.espera_da_sinal_de_vida", 'VIDA["fn"]()' in _i22.getsource(_jc22.esperar))
+
+# leitura natural: o que o revisor achou
+_n22 = _fn22.naturalizar
+confere("fala22.rs_maiusculo_e_estado", _n22("Moro em Porto Alegre, RS") == "Moro em Porto Alegre, RS" and "ha ha" in _n22("tá bom rs"), _n22("Moro em Porto Alegre, RS"))
+confere("fala22.sigla_curta_nao_expande", _n22("Cliente PF") == "Cliente PF" and _n22("Estado MT") == "Estado MT", _n22("Cliente PF"))
+confere("fala22.palavra_ambigua_fica", _n22("ele duvida que venha") == "ele duvida que venha" and _n22("eu publico o video") == "eu publico o vídeo"
+        and _n22("ai meu deus") == "ai meu deus", _n22("eu publico o video"))
+confere("fala22.pronome_com_hifen", _n22("vou fazê-la amanhã") == "vou fazê-la amanhã", _n22("vou fazê-la amanhã"))
+confere("fala22.to_em_ingles", _n22("I want to go") == "I want to go")
+confere("fala22.codigo_lido_como_esta", _n22("select * from tb where n = 1 and x = 2;") == "select * from tb where n = 1 and x = 2;" and _fn22.parece_codigo("select a from b where c = 1;"))
+confere("fala22.html_de_chat_nao_e_codigo", not _fn22.parece_codigo("*urgente* <b>hoje</b>"))
+confere("fala22.quebra_de_linha_vira_pausa", _n22("Linha um\nLinha dois sem ponto\nLinha tres.") == "Linha um. Linha dois sem ponto. Linha três.", _n22("Linha um\nLinha dois"))
+confere("fala22.letra_solta_nao_expande", _n22("N/A") == "N/A" and _n22("Zona N") == "Zona N")
+confere("fala22.maiuscula_de_uma_letra", _n22("N vou hj") == "Não vou hoje", _n22("N vou hj"))
+confere("fala22.leitura_nao_perde_negacao", not _fn22.leitura_valida("nao vou de jeito nenhum amanha cedo pra la", "vou de jeito nenhum amanhã cedo para lá"))
+confere("fala22.mensagem_nao_vira_afirmacao", not _fn22.resposta_valida("nao vou na festa amanha pq to cansado", "O João disse que vai na festa amanhã")
+        and _fn22.resposta_valida("nao vou na festa amanha pq to cansado", "O João disse que não vai na festa amanhã porque está cansado"))
+class _HudQuebrado22:
+    @staticmethod
+    def jogo_aberto():
+        raise RuntimeError("x")
+_hud_ant22 = sys.modules.get("jarvis_hud")
+sys.modules["jarvis_hud"] = _HudQuebrado22
+confere("fala22.erro_ao_ver_jogo_conta_como_jogo", _fn22._jogo_aberto() is True)
+if _hud_ant22 is not None:
+    sys.modules["jarvis_hud"] = _hud_ant22
+else:
+    sys.modules.pop("jarvis_hud", None)
+_fn22.AVISAR["fn"] = lambda: None
+_fn22.montar("Ana", [("oi", False)], usar_ia=lambda: False)
+confere("fala22.gancho_de_aviso_vale_uma_leitura", _fn22.AVISAR["fn"] is None)
+_fn22.AVISAR["fn"] = lambda: None
+_fn22.preparar_leitura("oi tudo bem", usar_ia=lambda: False)
+confere("fala22.gancho_limpo_tambem_no_texto_copiado", _fn22.AVISAR["fn"] is None)
+
+# WhatsApp: mídia só quando a mensagem É o rótulo; hora da notificação fica
+for _s22 in ["Manda a foto", "Me manda o documento", "Vc viu o video?", "Boa foto!", "Segue o contato dele"]:
+    confere(f"zap22.texto_com_palavra_de_midia[{_s22}]", _jz22.descrever_corpo(_s22) == (_s22, False), str(_jz22.descrever_corpo(_s22)))
+confere("zap22.rotulos_continuam_midia", _jz22.descrever_corpo("Mensagem de voz (0:12)")[1] and _jz22.descrever_corpo("Contato: Ana")[1] and _jz22.descrever_corpo("Localização")[1])
+confere("zap22.notificacao_mantem_a_hora", _jz22.descrever_corpo("Reuniao amanha 14:30", ocr=False)[0] == "Reuniao amanha 14:30" and _jz22.descrever_corpo("Reuniao amanha 14:30")[0] == "Reuniao amanha")
+confere("zap22.leitura_de_notificacao_usa_ocr_false", 'descrever_corpo(i["corpo"], ocr=False)' in _i22.getsource(_jz22._zap))
+_jz22.ULTIMA["ts"] = 0.0
+confere("zap22.o_que_ele_disse_sem_contexto_nao_e_zap", _jz22._zap(c.Fala("o que ele disse"), Ctx()) is None)
+
+# lembretes: "às 15 e 30", "às oito e quinze", "à uma e meia"
+for _s22, _h22 in [("me lembra as 15 e 30 de ligar", "15:30"), ("me lembra as quinze e trinta de ligar", "15:30"), ("me lembra as oito e quinze da noite de x", "20:15"),
+                   ("me lembra a uma e meia da tarde de x", "13:30"), ("me lembra as 15h30 de x", "15:30"), ("me lembra as 9 e vinte e cinco da noite de x", "21:25"),
+                   ("me lembra as 8 horas e 20 minutos da noite de x", "20:20")]:
+    _r22 = c._hora_absoluta(c.norm(_s22))
+    confere(f"lemb22.hora[{_s22}]", bool(_r22) and _r22[0].strftime("%H:%M") == _h22 and c.norm(_s22)[_r22[1][1]:].startswith(" de "), str(_r22))
+confere("lemb22.daqui_a_uma_hora_nao_e_absoluto", c._hora_absoluta(c.norm("me lembra daqui a uma hora de x")) is None)
+confere("lemb22.meia_noite_e_meio_dia", c._hora_dita(0, 30) == "à meia-noite e 30 minutos" and c._hora_dita(12, 15) == "ao meio-dia e 15 minutos" and c._hora_dita(0, 0) == "à meia-noite")
+with c._LEMB_LOCK:
+    _lemb_ant22 = list(c._LEMBRETES)
+    c._LEMBRETES[:] = [{"id": 1, "quando": time.time() + 900, "texto": "x", "tipo": "timer", "dur": 900},
+                       {"id": 2, "quando": time.time() + 3600, "texto": "ligar", "tipo": "lembrete", "dur": 0},
+                       {"id": 3, "quando": time.time() + 1800, "texto": "desligar", "tipo": "sistema", "comando": "desligar", "dur": 1800}]
+_r22 = c.tratar(c.Fala("cancela o timer"), Ctx())
+_tipos22 = sorted(x["tipo"] for x in c._LEMBRETES)
+confere("lemb22.cancela_timer_so_apaga_timer", _tipos22 == ["lembrete", "sistema"] and "desligamento agendado continua" in (_r22 or ""), f"{_tipos22} {_r22}")
+_r22 = c.tratar(c.Fala("cancela os lembretes"), Ctx())
+confere("lemb22.cancela_lembretes_preserva_desligamento", [x["tipo"] for x in c._LEMBRETES] == ["sistema"], str(_r22))
+with c._LEMB_LOCK:
+    c._LEMBRETES[:] = _lemb_ant22
+    c._salvar_lembretes()
+
+confere("jogo22.nao_ativa_nao_liga", c._modo_jogo(c.Fala("nao ativa o modo jogo"), Ctx()) is None and c._modo_jogo(c.Fala("nao quero o modo jogo"), Ctx()) is None)
+confere("clima22.dia_da_semana_nao_e_cidade", "domingo" in _i22.getsource(c._clima) if hasattr(c, "_clima") else "fim de semana|final de semana" in _i22.getsource(c))
+
+# limpeza: não apaga a extração de um .exe aberto
+_tmp22 = Path(_tf22.mkdtemp())
+(_tmp22 / "_MEI12345").mkdir()
+(_tmp22 / "_MEI12345" / "init.tcl").write_text("x")
+(_tmp22 / "velho.txt").write_text("x")
+for _f22 in (_tmp22 / "_MEI12345" / "init.tcl", _tmp22 / "velho.txt"):
+    os.utime(_f22, (time.time() - 5 * 86400, time.time() - 5 * 86400))
+_LIMPAR_TEMP_ORIGINAL(_tmp22, dias=1.0, prazo=10)
+confere("limpeza22.pula_pasta_do_pyinstaller", (_tmp22 / "_MEI12345" / "init.tcl").exists() and not (_tmp22 / "velho.txt").exists())
+confere("limpeza22.app_do_ollama_protegido", {"ollama app", "llama-server", "jarvis"} <= _ot22.PROTEGIDOS)
+
+# agente: radicais proibidos, ponte não vaza, log sem texto da pesquisa
+for _s22 in ["abre o notepad e digite oi", "desligue o pc", "apague o arquivo", "cole o texto", "usa o modo online"]:
+    confere(f"ia22.proibido[{_s22}]", bool(_ia22._PROIBIDOS.search(_s22)), _s22)
+confere("ia22.permitido_continua", not _ia22._PROIBIDOS.search("abre a pasta colegas") and not _ia22._PROIBIDOS.search("usa o modo offline"))
+_ponte22 = _ag22.Ponte()
+_ped22 = _ag22.Pedido(lambda: "x")
+_ped22.cancelado = True
+_ponte22.fila.put(_ped22)
+_ponte22.atender(0.1)
+confere("agente22.pedido_cancelado_libera_quem_espera", _ped22.pronto.is_set())
+# barreira do celular dentro das ações (não numa lista de frases)
+import jarvis_remoto as _jr22
+# dublês: se a barreira falhasse, NADA real aconteceria (sem shutdown, sem suspender, sem teclado, sem área de transferência)
+_reais22 = (c.subprocess.run, c._dll, c.ler_area, c.escrever_area, c._combo)
+_tocou_real22 = []
+c.subprocess.run = lambda *a, **k: _tocou_real22.append("run")
+c._dll = lambda *a, **k: _tocou_real22.append("dll")
+c.ler_area = lambda *a, **k: _tocou_real22.append("ler") or ""
+c.escrever_area = lambda *a, **k: _tocou_real22.append("escrever")
+c._combo = lambda *a, **k: _tocou_real22.append("combo")
+_jr22._LOCAL.ctx = Ctx()
+# (colar_texto/_tecla/_desligamento/_suspender estão trocados por dublês nos testes antigos: confere o fonte real deles)
+_fonte_c22 = open(c.__file__, encoding="utf-8").read().replace("\r\n", "\n")
+for _def22, _cond22 in [("def colar_texto(", "barrar_celular()"), ("def _tecla(", "if vk == VK_RETURN:\n        barrar_celular()"),
+                        ("def _desligamento(", "barrar_celular()"), ("def _suspender(", "barrar_celular()")]:
+    _corpo22 = _fonte_c22.split(_def22, 1)[1].split("\ndef ", 1)[0]
+    confere(f"remoto22.fonte_barra[{_def22}]", _cond22 in _corpo22)
+confere("remoto22.cancelar_desligamento_vale_do_celular", '"/a" not in args' in _fonte_c22)
+for _nome22, _fn22b in [("barreira", c.barrar_celular), ("selecao", lambda: ex._copiar_selecionado("x"))]:
+    try:
+        _fn22b()
+        _bar22 = False
+    except c.BloqueadoNoCelular:
+        _bar22 = True
+    confere(f"remoto22.acao_barrada[{_nome22}]", _bar22)
+confere("remoto22.area_de_transferencia_barrada", c._area(c.Fala("le o que eu copiei"), Ctx()) == c.MSG_SO_NO_PC)
+confere("remoto22.agendar_desligamento_barrado", c._agendar_acao(c.Fala("daqui a 10 minutos desliga o computador"), Ctx()) == c.MSG_SO_NO_PC)
+_jr22._LOCAL.ctx = None
+c.subprocess.run, c._dll, c.ler_area, c.escrever_area, c._combo = _reais22
+confere("remoto22.nada_real_foi_tocado", _tocou_real22 == [], str(_tocou_real22))
+confere("remoto22.no_pc_nao_barra", not c.pedido_do_celular())
+confere("remoto22.responder_remoto_trata_a_barreira", "except cmds.BloqueadoNoCelular" in _src_main22)
+confere("agente22.log_da_pesquisa_sem_texto", "{pergunta!r}" not in _i22.getsource(_ag22.pesquisar_na_web))
 
 print(f"\n{TOTAL - len(FALHAS)}/{TOTAL} verificações passaram.")
 for fl in FALHAS:
